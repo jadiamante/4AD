@@ -1336,4 +1336,4 @@ label.toggle { display: flex; gap: .5rem; align-items: flex-start; margin: .3rem
 .ge-reduced-motion *, .ge-reduced-motion *::before { animation: none !important; transition: none !important; }
 `);
 })(globalThis.GameEngine);
-GameEngine.BUILD = '2.1.0-3e2187c4';
+GameEngine.BUILD = '2.1.0-3d02d6a5';

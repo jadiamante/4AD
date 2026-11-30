@@ -16,7 +16,7 @@
   const FAD = root.FAD = Object.create(E);
   FAD.UI = Object.create(E.ui || {});
 })(typeof globalThis !== 'undefined' ? globalThis : window);
-FAD.BUILD = '2.1.0-3e2187c4';
+FAD.BUILD = '2.1.0-3d02d6a5';
 
 // ==== recursos del juego: ilustraciones del libro (32) y fuentes OFL (Cinzel, Alegreya Sans)
 (function (FAD) {
@@ -4239,7 +4239,7 @@ FAD.BUILD = '2.1.0-3e2187c4';
 
   class Board {
     constructor(app) {
-      this.app = app; this.zoom = 1; this.panX = 0; this.panY = 0; this.userMoved = false; this.lastCell = 40; this.offX = 0; this.offY = 0;
+      this.app = app; this.zoom = 1; this.panX = 0; this.panY = 0; this.userMoved = false; this.lastCell = 40; this.offX = 0; this.offY = 0; this.viewCell = -1; this.viewCx = 0; this.viewCy = 0; this.labels = [];
       this.prevPath = []; this.prevDoorTile = -1; this.prevDoorIdx = -1; this.showLegend = false; this.hits = []; this.doorHits = []; this.held = false; this.onTile = null; this.onDoor = null; this.doorInfo = null; this.onDoorHover = null; this.hoverDoor = null;
       this.root = el('div.board');
       this.canvas = el('canvas'); this.flashEl = el('div.board-flash');
@@ -4349,11 +4349,19 @@ FAD.BUILD = '2.1.0-3e2187c4';
       if (!game || game.map.tiles.length === 0) { g.fillStyle = th.sub; g.font = '15px "Alegreya Sans", sans-serif'; g.fillText('El mapa aparecerá al empezar la aventura', 24, 40); return; }
       let minX = 99, minY = 99, maxX = -1, maxY = -1;
       for (const p of game.map.tiles) for (const k of p.cells) { const x = Placed.kx(k), y = Placed.ky(k); minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }
-      const bw = maxX - minX + 3, bh = maxY - minY + 3, fit = Math.min(W / bw, H / bh), cell = Math.max(14, Math.min(96, fit)) * this.zoom;
-      let cx = (minX + maxX + 1) / 2, cy = (minY + maxY + 1) / 2;
-      const cur = game.currentTile();
-      if (!this.userMoved && cur != null && (cell * bw > W * 1.02 || cell * bh > H * 1.02)) { let sx = 0, sy = 0; for (const k of cur.cells) { sx += Placed.kx(k) + .5; sy += Placed.ky(k) + .5; } cx = sx / cur.cells.size; cy = sy / cur.cells.size; }
-      const ox = W / 2 + this.panX - cx * cell, oy = H / 2 + this.panY - cy * cell;
+      // Vista adaptable: el mapa entero entra siempre en el área útil (descontando el botón de la leyenda arriba y la barra de
+      // estado abajo, medidas con la escala del dispositivo), con todas las secciones a la misma escala. Al crecer el mapa o
+      // cambiar el tamaño del tablero, la escala y el centro se acercan al encuadre con una animación corta en vez de saltar.
+      const cur = game.currentTile(), sc = GameEngine.device ? GameEngine.device.scale : 1;
+      const top = Board.VIEW_TOP * sc, bottom = cur != null ? this.statusHeight(g, W, cur) + 16 : Board.VIEW_BOTTOM * sc;
+      const bw = maxX - minX + 2, bh = maxY - minY + 2;
+      const usableW = Math.max(60, W - 2 * Board.VIEW_PAD), usableH = Math.max(60, H - top - bottom);
+      const fitCell = Math.max(Board.MIN_CELL, Math.min(Board.MAX_CELL, Math.min(usableW / bw, usableH / bh)));
+      const animating = this.stepView(fitCell, (minX + maxX + 1) / 2, (minY + maxY + 1) / 2);
+      const cell = this.viewCell * this.zoom, cx = this.viewCx, cy = this.viewCy;
+      // El centro del área útil queda corrido por la diferencia entre la barra de estado y el botón superior.
+      const ox = W / 2 + this.panX - cx * cell, oy = H / 2 + (top - bottom) / 2 + this.panY - cy * cell;
+      this.labels = [];
       g.save(); g.translate(ox, oy);
       for (const p of game.map.tiles) this.drawTile(g, p, cell, p === cur);
       this.doorHits = []; for (const p of game.map.tiles) this.drawDoors(g, p, cell);
@@ -4361,7 +4369,38 @@ FAD.BUILD = '2.1.0-3e2187c4';
       this.drawLabels(g, cell, cur); this.drawTokens(g, cur, cell); this.drawPreview(g, cell);
       g.restore();
       this.drawChrome(g, W, H, cur);
+      if (animating) this.repaint();
     }
+    /**
+     * Acerca la escala y el centro de la vista a los del encuadre completo: paso exponencial (25 % por cuadro) con corte cuando
+     * la diferencia es menor a medio píxel. La primera vez, o con movimiento reducido, se toma el encuadre directo.
+     * Devuelve true mientras falten cuadros; el ciclo se corta solo si el tablero no está en el documento.
+     */
+    stepView(tCell, tCx, tCy) {
+      const snap = () => { this.viewCell = tCell; this.viewCx = tCx; this.viewCy = tCy; return false; };
+      if (!(this.viewCell > 0) || !this.root.isConnected || Board.reducedMotion()) return snap();
+      const k = .25;
+      this.viewCell += (tCell - this.viewCell) * k; this.viewCx += (tCx - this.viewCx) * k; this.viewCy += (tCy - this.viewCy) * k;
+      const done = Math.abs(tCell - this.viewCell) < .05 && Math.abs(tCx - this.viewCx) * this.viewCell < .5 && Math.abs(tCy - this.viewCy) * this.viewCell < .5;
+      return done ? snap() : true;
+    }
+    /** Rótulos sin superposición: cada rótulo prueba abajo y arriba de su lugar; si no hay hueco devuelve null y queda el tooltip. */
+    placeLabel(x, y, w, h) {
+      for (const dy of [0, h + 2, -(h + 2), 2 * (h + 2), -2 * (h + 2)]) {
+        const r = [x, y + dy, w, h];
+        if (!this.labels.some(o => r[0] < o[0] + o[2] && o[0] < r[0] + r[2] && r[1] < o[1] + o[3] && o[1] < r[1] + r[3])) { this.labels.push(r); return r; }
+      }
+      return null;
+    }
+    statusText(cur) {
+      const back = this.game.map.path(cur.index, 0).length - 1;
+      return 'Estás en: ' + (cur.corridor() ? 'Pasillo' : 'Sala') + ' #' + (cur.index + 1) + ' · secciones descubiertas: ' + this.game.map.tiles.length + ' · para volver a la entrada: ' + back + (back === 1 ? ' tramo' : ' tramos') + (this.prevPath.length > 1 ? ' · ruta: ' + this.prevPath.map(ix => '#' + (ix + 1)).join(' → ') : '');
+    }
+    statusLines(g, W, cur) {
+      const sc = GameEngine.device ? GameEngine.device.scale : 1; g.font = Math.round(12 * sc) + 'px "Alegreya Sans", sans-serif';
+      return wrap(g, this.statusText(cur), W - 32 * sc);
+    }
+    statusHeight(g, W, cur) { const sc = GameEngine.device ? GameEngine.device.scale : 1; return this.statusLines(g, W, cur).length * 15 * sc + 8 * sc; }
     drawTile(g, p, c, current) {
       const th = UI.th; let f = p.corridor() ? th.floorCorr : th.floor; if (p.visited && th.dark) f = UI.shade(f, 1.2);
       for (const k of p.cells) { const x = Placed.kx(k) * c, y = Placed.ky(k) * c; g.fillStyle = f; g.fillRect(x, y, c, c); g.strokeStyle = UI.rgba(th.wall, .22); g.lineWidth = 1; g.strokeRect(x, y, c, c); }
@@ -4474,7 +4513,7 @@ FAD.BUILD = '2.1.0-3e2187c4';
         if (need > n) { this.drawCrowded(g, p, cur, cells, toks, c, need); continue; }
         let k = 0;
         for (const t of toks) if (t.enemy()) { const idx = Math.max(0, n - 1 - k); used[idx] = true; let x = Placed.kx(cells[idx]) * c + c / 2; const y = Placed.ky(cells[idx]) * c + c / 2; if (n === 1 || (k > 0 && idx === 0)) x += c * .15 * k; this.drawEnemy(g, t, x, y, c); k++; }
-        if (p === cur) { let hi = 0; game.party.forEach((h, hx) => { const idx = Math.min(hi, n - 1), first = !used[idx]; used[idx] = true; hi++; const r = Math.max(8, c * .34); const x = Placed.kx(cells[idx]) * c + c / 2 + (first ? 0 : c * .2), y = Placed.ky(cells[idx]) * c + c / 2 + (first ? 0 : c * .12); this.drawHero(g, h, hx, x, y, r); }); }
+        if (p === cur) { let hi = 0; game.party.forEach((h, hx) => { const idx = Math.min(hi, n - 1), first = !used[idx]; used[idx] = true; hi++; const r = Math.max(2.5, c * .34); const x = Placed.kx(cells[idx]) * c + c / 2 + (first ? 0 : c * .2), y = Placed.ky(cells[idx]) * c + c / 2 + (first ? 0 : c * .12); this.drawHero(g, h, hx, x, y, r); }); }
         let m = Math.floor(n / 2);
         for (const t of toks) if (!t.enemy()) { let idx = m % n, guard = 0; while (used[idx] && guard++ < n) idx = (idx + 1) % n; used[idx] = true; m = idx + 1; this.drawMarker(g, t, Placed.kx(cells[idx]) * c + c / 2, Placed.ky(cells[idx]) * c + c / 2, c); }
       }
@@ -4484,7 +4523,7 @@ FAD.BUILD = '2.1.0-3e2187c4';
       for (const k of cells) for (let sy = 0; sy < m; sy++) for (let sx = 0; sx < m; sx++) slots.push([Placed.kx(k) * c + (sx + .5) * ce, Placed.ky(k) * c + (sy + .5) * ce]);
       let lo = 0, hi = slots.length - 1;
       for (const t of toks) if (t.enemy() && hi >= lo) { const q = slots[hi--]; this.drawEnemy(g, t, q[0], q[1], ce); }
-      if (p === cur) for (let hx = 0; hx < this.game.party.length && lo <= hi; hx++) { const q = slots[lo++]; this.drawHero(g, this.game.party[hx], hx, q[0], q[1], Math.max(5, ce * .36)); }
+      if (p === cur) for (let hx = 0; hx < this.game.party.length && lo <= hi; hx++) { const q = slots[lo++]; this.drawHero(g, this.game.party[hx], hx, q[0], q[1], Math.max(2, ce * .36)); }
       const mid = lo + Math.max(0, Math.floor((hi - lo + 1) / 2) - 1);
       for (const t of toks) if (!t.enemy()) { if (lo > hi) break; const idx = Math.min(Math.max(mid, lo), hi); const q = slots.splice(idx, 1)[0]; hi--; this.drawMarker(g, t, q[0], q[1], ce); }
     }
@@ -4499,7 +4538,7 @@ FAD.BUILD = '2.1.0-3e2187c4';
     }
     drawEnemy(g, t, x, y, c) {
       const th = UI.th, boss = t.kind === K.BOSS || t.kind === K.FINAL_BOSS, fin = t.kind === K.FINAL_BOSS;
-      const r = Math.max(6, c * (fin ? .5 : boss ? .44 : .36));
+      const r = Math.max(2.5, c * (fin ? .5 : boss ? .44 : .36));
       const base = t.kind === K.VERMIN ? '#B5651D' : t.kind === K.MINION ? th.bad : t.kind === K.WEIRD ? '#8E4EC6' : fin ? '#7A0019' : '#B3261E';
       g.fillStyle = 'rgba(0,0,0,.27)'; g.beginPath(); g.ellipse(x + 2, y + r * .65, r, r * .25, 0, 0, Math.PI * 2); g.fill();
       if (t.kind === K.WEIRD) { g.beginPath(); for (let i = 0; i < 6; i++) { const a = Math.PI / 3 * i + Math.PI / 6; g.lineTo(x + r * Math.cos(a), y + r * Math.sin(a)); } g.closePath(); }
@@ -4509,11 +4548,11 @@ FAD.BUILD = '2.1.0-3e2187c4';
       if (boss) skull(g, x, y + r * .05, r * .62, '#FFFFFF', UI.shade(base, .45));
       else { g.fillStyle = '#FFF'; g.font = 'bold ' + Math.round(r * 1.1) + 'px "Alegreya Sans", sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(String(t.count), x, y + 1); g.textAlign = 'left'; g.textBaseline = 'alphabetic'; }
       if (fin) crown(g, x, y - r - 3, r * .8);
-      if (c >= 30) { const fs = Math.max(10, Math.min(13 * GameEngine.device.scale, c * .26)); g.font = 'bold ' + fs + 'px "Alegreya Sans", sans-serif'; const lab = !boss ? t.label + ' · niv ' + t.level : t.label + ' · niv ' + t.level + ' · ' + t.count + ' vidas'; const w = g.measureText(lab).width + 10; g.fillStyle = 'rgba(0,0,0,.67)'; rr(g, x - w / 2, y + r + 3, w, fs + 6, 5); g.fill(); g.fillStyle = '#FFF'; g.fillText(lab, x - w / 2 + 5, y + r + 3 + fs + 1); }
+      if (c >= 30) { const fs = Math.max(10, Math.min(13 * GameEngine.device.scale, c * .26)); g.font = 'bold ' + fs + 'px "Alegreya Sans", sans-serif'; const lab = !boss ? t.label + ' · niv ' + t.level : t.label + ' · niv ' + t.level + ' · ' + t.count + ' vidas'; const w = g.measureText(lab).width + 10, lr = this.placeLabel(x - w / 2, y + r + 3, w, fs + 6); if (lr) { g.fillStyle = 'rgba(0,0,0,.67)'; rr(g, lr[0], lr[1], w, lr[3], 5); g.fill(); g.fillStyle = '#FFF'; g.fillText(lab, lr[0] + 5, lr[1] + fs + 1); } }
       this.hits.push({ x, y, r, tip: t.label + ' — nivel ' + t.level + (boss ? ', ' + t.count + ' vidas' : ', ' + t.count + ' criatura(s)') + ({ VERMIN: ' (alimañas)', MINION: ' (esbirros)', WEIRD: ' (monstruo raro)', FINAL_BOSS: ' (JEFE FINAL)' }[t.kind.name] || ' (jefe)') });
     }
     drawMarker(g, t, x, y, c) {
-      const th = UI.th, r = Math.max(8, c * .27); let tip;
+      const th = UI.th, r = Math.max(2.5, c * .27); let tip;
       switch (t.kind) {
         case K.TREASURE: chest(g, x, y, r); tip = t.label; break;
         case K.TRAP: tri(g, x, y, r, th.warn); tip = 'Trampa: ' + t.label; break;
@@ -4531,8 +4570,8 @@ FAD.BUILD = '2.1.0-3e2187c4';
       for (const p of this.game.map.tiles) {
         let first = p.cells.values().next().value; for (const k of p.cells) if (Placed.ky(k) < Placed.ky(first) || Placed.ky(k) === Placed.ky(first) && Placed.kx(k) < Placed.kx(first)) first = k;
         const t = '#' + (p.index + 1) + (p.index === 0 ? ' Entrada' : '') + (p === cur ? ' · Aquí' : ''); const fs = Math.max(9, Math.min(13 * GameEngine.device.scale, c * .24));
-        g.font = 'bold ' + fs + 'px "Alegreya Sans", sans-serif'; const w = g.measureText(t).width + 8, x = Placed.kx(first) * c + 3, y = Placed.ky(first) * c + 3;
-        g.fillStyle = p === cur ? UI.rgba(th.accent, .92) : 'rgba(0,0,0,.59)'; rr(g, x, y, w, fs + 5, 4); g.fill(); g.fillStyle = '#FFF'; g.fillText(t, x + 4, y + fs);
+        g.font = 'bold ' + fs + 'px "Alegreya Sans", sans-serif'; const w = g.measureText(t).width + 8, lr = this.placeLabel(Placed.kx(first) * c + 3, Placed.ky(first) * c + 3, w, fs + 5); if (!lr) continue;
+        g.fillStyle = p === cur ? UI.rgba(th.accent, .92) : 'rgba(0,0,0,.59)'; rr(g, lr[0], lr[1], w, lr[3], 4); g.fill(); g.fillStyle = '#FFF'; g.fillText(t, lr[0] + 4, lr[1] + fs);
       }
     }
     drawPreview(g, c) {
@@ -4562,9 +4601,7 @@ FAD.BUILD = '2.1.0-3e2187c4';
       this.legendBox = [10, 10, bw, bh];
       g.fillStyle = 'rgba(0,0,0,.63)'; rr(g, 10, 10, bw, bh, 7 * sc); g.fill(); g.fillStyle = '#FFF'; g.fillText(lbl, 10 + 10 * sc, 10 + bh / 2 + 4.5 * sc);
       if (cur != null) {
-        const back = this.game.map.path(cur.index, 0).length - 1;
-        const st = 'Estás en: ' + (cur.corridor() ? 'Pasillo' : 'Sala') + ' #' + (cur.index + 1) + ' · secciones descubiertas: ' + this.game.map.tiles.length + ' · para volver a la entrada: ' + back + (back === 1 ? ' tramo' : ' tramos') + (this.prevPath.length > 1 ? ' · ruta: ' + this.prevPath.map(ix => '#' + (ix + 1)).join(' → ') : '');
-        g.font = F(12); const ls = wrap(g, st, W - 32 * sc), lh = 15 * sc, hh = ls.length * lh + 8 * sc, y0 = H - hh - 8;
+        const ls = this.statusLines(g, W, cur), lh = 15 * sc, hh = ls.length * lh + 8 * sc, y0 = H - hh - 8;
         g.fillStyle = 'rgba(0,0,0,.65)'; rr(g, 8, y0, W - 16, hh, 6 * sc); g.fill(); g.fillStyle = '#FFF'; ls.forEach((l, i) => g.fillText(l, 8 + 8 * sc, y0 + 4 * sc + 11 * sc + i * lh));
       }
       if (!this.showLegend) return;
@@ -4619,6 +4656,9 @@ FAD.BUILD = '2.1.0-3e2187c4';
   function starIcon(g, x, y, r, col) { g.beginPath(); for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + Math.PI / 5 * i, q = i % 2 === 0 ? r : r * .45; g.lineTo(x + q * Math.cos(a), y + q * Math.sin(a)); } g.closePath(); g.fillStyle = col; g.fill(); g.strokeStyle = '#FFF'; g.lineWidth = 1.5; g.stroke(); }
   function diamond(g, x, y, r, col) { g.beginPath(); g.moveTo(x, y - r); g.lineTo(x + r * .8, y); g.lineTo(x, y + r); g.lineTo(x - r * .8, y); g.closePath(); g.fillStyle = col; g.fill(); g.strokeStyle = '#FFF'; g.lineWidth = 1.5; g.stroke(); }
   function grave(g, x, y, r) { g.fillStyle = '#8A8F98'; rr(g, x - r * .6, y - r * .8, r * 1.2, r * 1.7, r * .45); g.fill(); g.strokeStyle = '#4A4F58'; g.lineWidth = 2; g.beginPath(); g.moveTo(x, y - r * .5); g.lineTo(x, y + r * .3); g.moveTo(x - r * .3, y - r * .2); g.lineTo(x + r * .3, y - r * .2); g.stroke(); }
+  // Vista adaptable (mismos valores que BoardView de Java): tamaño de casilla permitido y márgenes del área útil en px CSS.
+  Board.MIN_CELL = 6; Board.MAX_CELL = 96; Board.VIEW_PAD = 16; Board.VIEW_TOP = 46; Board.VIEW_BOTTOM = 40;
+  Board.reducedMotion = () => { try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) { return false; } };
   Board.ExitLook = Object.freeze({ CLOSED: 'CLOSED', LOCKED: 'LOCKED', LOCKED_PICK_FAILED: 'LOCKED_PICK_FAILED', OPEN: 'OPEN', OPEN_PASSAGE_SIDE: 'OPEN_PASSAGE_SIDE', BLOCKED: 'BLOCKED', OPENING_NEW: 'OPENING_NEW', OPENING_USED: 'OPENING_USED' });
   UI.Board = Board;
   UI.drawTileThumb = function (canvas, def, label) {
