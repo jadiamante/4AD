@@ -76,7 +76,7 @@
   E.str = (o) => o == null ? 'null' : String(o);
 
   // ------------------------------------------------------------------ JSON (mismo formato de escritura que la versión Java)
-  const MAX_CHARS = 32 * 1024 * 1024, MAX_DEPTH = 64;
+  const MAX_CHARS = 32 * 1024 * 1024, MAX_DEPTH = 64, NEEDS_ESC = /["\\\u0000-\u001f]/;
   function isWs(c) { return c === ' ' || c === '\n' || c === '\r' || c === '\t' || c === '\f' || c === '\v' || c === '\u001c' || c === '\u001d' || c === '\u001e' || c === '\u001f'; }
   const Json = E.Json = {
     MAX_CHARS, MAX_DEPTH,
@@ -90,16 +90,21 @@
       const expect = (c) => { if (i >= s.length || s[i] !== c) throw new Error("se esperaba '" + c + "' en " + i); i++; };
       const str = () => {
         expect('"'); let b = '';
-        while (at(i) !== '"') {
-          const c = s[i++];
-          if (c === '\\') {
+        for (;;) {
+          // Tramo sin comillas ni barras: se copia de una vez con substring en lugar de carácter por carácter.
+          let j = i; while (j < s.length) { const k = s.charCodeAt(j); if (k === 34 || k === 92) break; j++; }
+          if (j > i) { b += s.substring(i, j); i = j; }
+          if (i >= s.length) throw new Error("se esperaba '\"' en " + i);
+          if (s.charCodeAt(i) === 34) break;
+          i++;
+          {
             const e = at(i++);
             switch (e) {
               case 'n': b += '\n'; break; case 't': b += '\t'; break; case 'r': b += '\r'; break; case 'b': b += '\b'; break; case 'f': b += '\f'; break;
               case 'u': { const h = s.substring(i, i + 4); if (!/^[0-9a-fA-F]{4}$/.test(h)) throw new Error('escape \\u inválido en ' + i); b += String.fromCharCode(parseInt(h, 16)); i += 4; break; }
               default: b += e;
             }
-          } else b += c;
+          }
         }
         i++; return b;
       };
@@ -135,8 +140,11 @@
     write(o) { const out = []; write(out, o, 0); return out.join(''); },
     quote(t) {
       if (t == null) return 'null';
+      const str = String(t);
+      // Caso común: nada que escapar.
+      if (!NEEDS_ESC.test(str)) return '"' + str + '"';
       let b = '"';
-      for (const c of String(t)) {
+      for (const c of str) {
         const code = c.charCodeAt(0);
         if (c === '"') b += '\\"'; else if (c === '\\') b += '\\\\'; else if (c === '\n') b += '\\n'; else if (c === '\r') b += '\\r'; else if (c === '\t') b += '\\t';
         else if (code < 0x20) b += '\\u' + code.toString(16).padStart(4, '0'); else b += c;
@@ -177,12 +185,17 @@
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
     0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
-  E.utf8 = (s) => new TextEncoder().encode(s);
+  // Codificador UTF-8, palabras del mensaje y tabla hexadecimal se crean una vez: el hash se llama al guardar, al cargar y al
+  // verificar firmas, y así no genera basura en cada llamada.
+  const ENC = new TextEncoder(), W64 = new Uint32Array(64), HS = new Uint32Array(8), HEX = [];
+  const H0 = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  for (let k = 0; k < 256; k++) HEX.push((k < 16 ? '0' : '') + k.toString(16));
+  E.utf8 = (s) => ENC.encode(s);
   E.sha256Hex = function (text) {
-    const msg = typeof text === 'string' ? E.utf8(text) : text;
+    const msg = typeof text === 'string' ? ENC.encode(text) : text;
     const l = msg.length, nb = ((l + 9 + 63) >> 6) << 6, b = new Uint8Array(nb); b.set(msg); b[l] = 0x80;
     const bits = l * 8, dv = new DataView(b.buffer); dv.setUint32(nb - 4, bits >>> 0); dv.setUint32(nb - 8, Math.floor(bits / 0x100000000));
-    const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]), w = new Uint32Array(64);
+    const H = HS; H.set(H0); const w = W64;
     for (let o = 0; o < nb; o += 64) {
       for (let t = 0; t < 16; t++) w[t] = dv.getUint32(o + t * 4);
       for (let t = 16; t < 64; t++) { const x = w[t - 15], y = w[t - 2]; const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3); const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10); w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0; }
@@ -194,8 +207,27 @@
       }
       H[0] += a; H[1] += bb; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
     }
-    return [...H].map(x => x.toString(16).padStart(8, '0')).join('');
+    let out = '';
+    for (const x of H) out += HEX[x >>> 24] + HEX[(x >>> 16) & 255] + HEX[(x >>> 8) & 255] + HEX[x & 255];
+    return out;
   };
+
+  // ================================================================== ANIMACIÓN INDEPENDIENTE DE LA CADENCIA
+  /**
+   * Las animaciones por pasos («valor *= 0,86 por cuadro») están calibradas a 60 cuadros por segundo. Con
+   * requestAnimationFrame la cadencia real depende de la pantalla (60, 120, 144 Hz) y de la carga: estos ayudantes convierten
+   * el factor por cuadro en un factor por tiempo transcurrido. A 60 cps el resultado es idéntico; con otra cadencia la curva
+   * se mantiene.
+   */
+  E.anim = Object.freeze({
+    FRAME_MS: 1000 / 60,
+    /** Factor de decaimiento equivalente a perFrame para dtMs (acotado a 4 cuadros por paso, como en la versión Java). */
+    decay(perFrame, dtMs) { const f = Math.max(0, Math.min(4, dtMs / (1000 / 60))); return Math.pow(perFrame, f); },
+    /** Fracción de acercamiento equivalente a perFrame («x += (meta - x) * k») para dtMs. */
+    approach(perFrame, dtMs) { return 1 - E.anim.decay(1 - perFrame, dtMs); },
+    /** Reloj de paso: tick() devuelve los ms desde la llamada anterior (un cuadro nominal en la primera). */
+    clock() { let last = 0; return { tick() { const now = performance.now(), dt = last === 0 ? 1000 / 60 : now - last; last = now; return dt; }, reset() { last = 0; } }; },
+  });
 
   // ================================================================== AZAR REPRODUCIBLE
   /**
@@ -237,6 +269,46 @@
     keys() { const out = []; if (this.ls) { let n = 0; try { n = this.ls.length; } catch (e) { return out; } for (let i = 0; i < n; i++) { const k = this.ls.key(i); if (k.startsWith(this.prefix)) out.push(k.substring(this.prefix.length)); } } else for (const k of this.mem.keys()) if (k.startsWith(this.prefix)) out.push(k.substring(this.prefix.length)); return out; }
   }
   E.KV = KV;
+
+  // ================================================================== REGISTRO DE ERRORES
+  /**
+   * Registro de errores no previstos. Sin él, una excepción en un manejador de eventos sólo aparece en la consola del
+   * navegador (que el usuario no ve) y la acción queda a medias sin aviso. Cada error se agrega al almacenamiento bajo una
+   * clave con fecha, versión, navegador y traza; al superar MAX_CHARS el registro pasa a <clave>.1 (rotación de un nivel).
+   * Nunca lanza: si no puede escribir, sigue. onFirst se llama una sola vez por sesión, para mostrar un aviso.
+   */
+  const errorLog = {
+    MAX_CHARS: 512 * 1024, kv: null, key: 'errores.log', version: '', onFirst: null, shown: false, installed: false,
+    install(opts) {
+      Object.assign(errorLog, { kv: opts.kv, key: opts.key || errorLog.key, version: opts.version || '', onFirst: opts.onFirst || null });
+      if (errorLog.installed || typeof window === 'undefined') return; errorLog.installed = true;
+      window.addEventListener('error', (ev) => errorLog.report(ev.error || new Error(String(ev.message || 'error') + (ev.filename ? ' (' + ev.filename + ':' + ev.lineno + ')' : '')), 'error'));
+      window.addEventListener('unhandledrejection', (ev) => errorLog.report(ev.reason instanceof Error ? ev.reason : new Error('promesa rechazada: ' + String(ev.reason)), 'promesa'));
+    },
+    /** Agrega el error al registro y, la primera vez en la sesión, avisa. */
+    report(err, where) {
+      const ok = errorLog.record(err, where);
+      if (!errorLog.shown && errorLog.onFirst) { errorLog.shown = true; try { errorLog.onFirst(err, ok); } catch (e) { /* el aviso nunca interrumpe */ } }
+    },
+    /** Escribe la entrada; devuelve false si no hay almacenamiento o no se pudo escribir. */
+    record(err, where) {
+      try {
+        const kv = errorLog.kv; if (!kv) return false;
+        const e = err instanceof Error ? err : new Error(String(err));
+        const nav = typeof navigator !== 'undefined' ? navigator.userAgent : '?';
+        const entry = '---- ' + new Date().toISOString().replace(/\.\d+Z$/, 'Z') + ' · v' + errorLog.version + ' · ' + (where || '?') + ' · ' + nav + '\n'
+          + String(e.stack || (e.name + ': ' + e.message)).slice(0, 8192) + '\n\n';
+        let cur = kv.get(errorLog.key) || '';
+        if (cur.length + entry.length > errorLog.MAX_CHARS) { kv.set(errorLog.key + '.1', cur); cur = ''; }
+        kv.set(errorLog.key, cur + entry);
+        return true;
+      } catch (e) { return false; }
+    },
+    /** Texto completo del registro (el rotado primero), para descargarlo. */
+    text() { const kv = errorLog.kv; if (!kv) return ''; return (kv.get(errorLog.key + '.1') || '') + (kv.get(errorLog.key) || ''); },
+    clear() { const kv = errorLog.kv; if (kv) { kv.remove(errorLog.key); kv.remove(errorLog.key + '.1'); } },
+  };
+  E.errorLog = errorLog;
 
   // ================================================================== ARCHIVOS .zip
   /** CRC-32 (polinomio 0xEDB88320, el de zip): verifica que la entrada descomprimida no esté dañada ni alterada en tránsito. */
@@ -381,7 +453,19 @@
   const el = U.el;
   U.txt = (s, cls) => el('div' + (cls ? '.' + cls.split(' ').join('.') : ''), { text: s });
   U.esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  U.clear = (n) => { while (n.firstChild) n.removeChild(n.firstChild); return n; };
+  U.clear = (n) => { if (n.replaceChildren) n.replaceChildren(); else while (n.firstChild) n.removeChild(n.firstChild); return n; };
+  /**
+   * Trabajo diferido al próximo cuadro, agrupado por clave: varias llamadas en el mismo ciclo se resuelven en una sola. Sirve
+   * para lecturas de medidas (scrollHeight, offsetParent) que, hechas en medio de una reconstrucción, forzarían un cálculo de
+   * diseño síncrono por cada una.
+   */
+  const frameJobs = new Map(); let frameRaf = 0;
+  const runFrame = () => { frameRaf = 0; const jobs = [...frameJobs.values()]; frameJobs.clear(); for (const f of jobs) { try { f(); } catch (e) { console.error(e); E.errorLog.report(e, 'cuadro'); } } };
+  U.nextFrame = (key, fn) => { frameJobs.set(key, fn); if (!frameRaf) frameRaf = (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16))(runFrame); };
+  /** Ejecuta ya un trabajo pendiente (p. ej. antes de atender una tecla que depende de él). */
+  U.flushFrame = (key) => { const f = frameJobs.get(key); if (f) { frameJobs.delete(key); f(); } };
+  /** Lleva una lista desplazable al final en el próximo cuadro (una sola lectura de diseño aunque se agreguen muchas filas). */
+  U.stickBottom = (node) => U.nextFrame(node, () => { node.scrollTop = node.scrollHeight; });
   U.card = (...kids) => el('div.card', ...kids);
   U.h = (lvl, s, cls) => el('h' + lvl + (cls ? '.' + cls : ''), { text: s });
   U.para = (msg) => { const d = el('div.para'); String(msg).split('\n').forEach((l, i) => { if (i) d.append(el('br')); d.append(l); }); return d; };
@@ -402,15 +486,43 @@
     if (opts.hover) { b.addEventListener('mouseenter', () => opts.hover(true)); b.addEventListener('mouseleave', () => opts.hover(false)); b.addEventListener('focus', () => opts.hover(true)); b.addEventListener('blur', () => opts.hover(false)); }
     return b;
   };
-  /** Numera hasta 9 botones habilitados y visibles de un contenedor para las teclas 1-9 (la tecla se dibuja a la izquierda). */
+  /**
+   * Numera hasta 9 botones habilitados y visibles para las teclas 1-9 (la tecla se dibuja a la izquierda). Se borran las
+   * marcas de todo el contenedor y se numeran los botones de scope (por omisión, el contenedor entero).
+   */
   U.keyedButtons = [];
-  U.numberKeys = function (container) {
-    const list = [...container.querySelectorAll('button.btn')].filter(b => !b.disabled && b.offsetParent !== null && !b.closest('.nokeys'));
+  U.numberKeys = function (container, scope) { U.nextFrame('numberKeys', () => numberKeysNow(container, scope || container)); };
+  /**
+   * Numeración por zonas: cuando un contenedor tiene varias zonas que en conjunto superan los 9 botones (p. ej., una tarjeta
+   * por personaje), las teclas 1-9 se asignan a la zona que tiene el foco y pasan a otra en cuanto el foco entra en ella
+   * (flechas, Tab, clic o toque). La zona activa se recuerda por posición, así sobrevive a la reconstrucción del contenido.
+   */
+  U.keyScopes = function (container, selector) {
+    let st = container.__keyScopes;
+    if (!st) {
+      st = container.__keyScopes = { selector, idx: 0 };
+      container.addEventListener('focusin', (ev) => {
+        const s = ev.target && ev.target.closest ? ev.target.closest(st.selector) : null; if (!s || !container.contains(s)) return;
+        const i = [...container.querySelectorAll(st.selector)].indexOf(s);
+        if (i >= 0 && i !== st.idx) { st.idx = i; U.numberKeys(container, s); }
+      });
+    }
+    st.selector = selector;
+    const all = [...container.querySelectorAll(selector)];
+    if (!all.length) { U.numberKeys(container); return; }
+    if (st.idx >= all.length) st.idx = 0;
+    U.numberKeys(container, all[st.idx]);
+  };
+  /** Numeración pendiente aplicada en el acto: la llama el manejador de teclas antes de leer U.keyedButtons. */
+  U.flushKeys = () => U.flushFrame('numberKeys');
+  function numberKeysNow(container, scope) {
+    if (!container.isConnected || !scope.isConnected) return;
+    const list = [...scope.querySelectorAll('button.btn')].filter(b => !b.disabled && b.offsetParent !== null && !b.closest('.nokeys'));
     U.keyedButtons = list.slice(0, 9);
     container.querySelectorAll('.khint').forEach(k => { if (k.parentNode) k.parentNode.classList.remove('keyed'); k.remove(); });
     U.keyedButtons.forEach((b, i) => { b.classList.add('keyed'); b.prepend(el('span.khint', { text: String(i + 1) })); });
-  };
-  U.clearKeys = () => { U.keyedButtons = []; };
+  }
+  U.clearKeys = () => { frameJobs.delete('numberKeys'); U.keyedButtons = []; };
 
   // ------------------------------------------------------------------ ventanas modales (pila)
   U.modals = [];
@@ -488,7 +600,8 @@
     const close = (e) => { if (!alive || (e && m.contains(e.target))) return; U.closePopup(); };
     const keys = (e) => { if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'GoBack' || e.key === 'BrowserBack') { e.preventDefault(); e.stopPropagation(); U.closePopup(); } };
     U.closePopup = () => { if (!alive) return; alive = false; m.remove(); document.removeEventListener('pointerdown', close, true); document.removeEventListener('keydown', keys, true); U.closePopup = () => {}; if (onClose) onClose(); };
-    setTimeout(() => { document.addEventListener('pointerdown', close, true); document.addEventListener('keydown', keys, true); }, 0);
+    // Se registran en la vuelta siguiente para no capturar el mismo clic que abrió el menú; si el menú ya se cerró, no se registran.
+    setTimeout(() => { if (!alive) return; document.addEventListener('pointerdown', close, true); document.addEventListener('keydown', keys, true); }, 0);
     const f = m.querySelector('button:not([disabled])'); if (f) f.focus();
   };
   U.popupOpen = () => !!document.querySelector('.popup');
@@ -511,7 +624,8 @@
   U.download = (name, text, mime) => {
     const blob = text instanceof Blob ? text : new Blob([text], { type: mime || 'application/json;charset=utf-8' });
     const a = el('a', { href: URL.createObjectURL(blob), download: E.safeFileName(name, 'archivo.json'), rel: 'noopener' }); document.body.append(a); a.click();
-    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    // Margen amplio antes de liberar el blob: algunos navegadores móviles inician la descarga con demora.
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 30000);
   };
   U.pickFile = (accept, binary) => new Promise((res, rej) => {
     const inp = el('input', { type: 'file', accept: accept || '' }); inp.style.display = 'none'; document.body.append(inp);
@@ -1022,6 +1136,9 @@
       this.canvas = canvas; this.gl = null; this.tex = {};
       try { this.gl = canvas.getContext('webgl', { antialias: true, alpha: false, premultipliedAlpha: false }) || canvas.getContext('experimental-webgl'); } catch (e) { this.gl = null; }
       if (this.gl) { try { this.init(); } catch (e) { console.warn('WebGL no disponible para los dados:', e); this.gl = null; } }
+      // Pérdida del contexto (GPU reiniciada, pestaña en segundo plano en móviles): se deja de dibujar en este lienzo en vez de
+      // emitir llamadas sobre un contexto inválido; la tirada siguiente crea un lienzo y un contexto nuevos.
+      this.lost = false; canvas.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); this.lost = true; });
       if (!this.gl) this.g2 = canvas.getContext('2d');
     }
     init() {
@@ -1050,6 +1167,7 @@
       const [W, H] = this.resize(), s = scene.duration <= 0 ? 1 : Math.min(1, t / scene.duration);
       const n = scene.dice.length, half = Math.max(1.7, scene.spacing * (n - 1) / 2 + 1.4);
       if (!this.gl) return this.draw2d(scene, s, W, H, dark);
+      if (this.lost || this.gl.isContextLost()) return;
       const gl = this.gl; gl.viewport(0, 0, W, H);
       gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       // fondo: paño de mesa
@@ -1096,7 +1214,7 @@
         g.restore();
       });
     }
-    dispose() { if (this.gl) { const ext = this.gl.getExtension('WEBGL_lose_context'); if (ext) ext.loseContext(); } }
+    dispose() { if (this.gl && !this.lost) { const ext = this.gl.getExtension('WEBGL_lose_context'); if (ext) ext.loseContext(); } }
   }
 
   E.Dice3D = { DiceScene, DiceRenderer, STYLES, defineStyles(o) { Object.assign(STYLES, o); } };
@@ -1264,8 +1382,9 @@ img { -webkit-user-drag: none; user-select: none; }
 .khint { flex: none; display: inline-grid; place-items: center; width: 1.25rem; height: 1.25rem; border-radius: .22rem; font: 700 .75rem/1 var(--font-body, sans-serif);
   background: color-mix(in srgb, currentColor 16%, transparent); border: 1px solid color-mix(in srgb, currentColor 43%, transparent); opacity: .85; text-shadow: none; }
 @supports not (background: color-mix(in srgb, red 10%, transparent)) { .khint { background: rgba(127,127,127,.18); border-color: rgba(127,127,127,.5); } }
-.btn .khint { position: absolute; left: .5625rem; top: 50%; transform: translateY(-50%); }
-.btn.keyed { padding-left: 2.4rem; padding-right: 1.2rem; }
+/* La marca de tecla va dentro del contenido del botón (elemento flex con su propio espacio): no depende del relleno del
+   botón, así ningún estilo que lo cambie (botones chicos, fichas, barras) puede hacer que se encime con el texto. */
+.btn .khint { position: static; margin-left: -.15rem; }
 .linklike { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; text-align: left; font-weight: 700; }
 .linklike:hover u, .linklike:focus-visible u { color: var(--accent); } .linklike:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: .25rem; }
 
@@ -1327,7 +1446,7 @@ label.toggle { display: flex; gap: .5rem; align-items: flex-start; margin: .3rem
 
 /* ---- entrada por toque: objetivos más grandes */
 [data-input="touch"] .btn { min-height: 2.875rem; }
-[data-input="touch"] .khint { display: none; } [data-input="touch"] .btn.keyed { padding-left: 1rem; padding-right: 1rem; } [data-input="touch"] .btn.small { min-height: 2.5rem; }
+[data-input="touch"] .khint { display: none; } [data-input="touch"] .btn.small { min-height: 2.5rem; }
 /* ---- TV y control remoto: foco muy visible, sin depender del puntero */
 [data-input="remote"] .btn:focus, [data-input="remote"] .pop-item:focus, [data-input="remote"] [tabindex]:focus, [data-input="remote"] .linklike:focus { outline: .2rem solid var(--accent); outline-offset: .2rem; }
 [data-input="remote"] .btn:focus::before { opacity: 1; }
@@ -1336,4 +1455,4 @@ label.toggle { display: flex; gap: .5rem; align-items: flex-start; margin: .3rem
 .ge-reduced-motion *, .ge-reduced-motion *::before { animation: none !important; transition: none !important; }
 `);
 })(globalThis.GameEngine);
-GameEngine.BUILD = '2.1.0-3d02d6a5';
+GameEngine.BUILD = '2.1.1-054652ad';
