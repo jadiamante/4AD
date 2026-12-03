@@ -1,0 +1,3 @@
+Cartas de enemigos (src/main/resources/art/c_*.jpg)
+Ilustraciones y diseño de las cartas provistos por el autor del proyecto para FourAgainstDarkness.
+Los datos de juego que muestran corresponden a «Cuatro contra la Oscuridad» (CORE).
