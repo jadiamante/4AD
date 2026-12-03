@@ -16,7 +16,7 @@
   const FAD = root.FAD = Object.create(E);
   FAD.UI = Object.create(E.ui || {});
 })(typeof globalThis !== 'undefined' ? globalThis : window);
-FAD.BUILD = '2.1.2-ad9de917';
+FAD.BUILD = '2.1.2-e1c155a0';
 
 // ==== recursos del juego: retratos de héroes (8), cartas de enemigos (24) y fuentes OFL (Cinzel, Alegreya Sans)
 (function (FAD) {
@@ -4341,7 +4341,17 @@ FAD.BUILD = '2.1.2-ad9de917';
   /** Retrato del monstruo: la ilustración de su carta, o null (se muestra la inicial). */
   UI.monsterArt = (id) => id == null ? null : (portraits.get(MonsterCards.canonical(id)) || null);
 
-  const cropOne = (id) => new Promise((resolve) => {
+  /**
+   * Recorte en el pool de workers (otros núcleos): decodificación, recorte y codificación PNG fuera del hilo principal. Si el
+   * navegador no ofrece workers u OffscreenCanvas, se usa el camino en el hilo principal con un lienzo (mismo resultado).
+   */
+  const cropOne = (id) => {
+    const src = UI.art('c_' + id); if (!src) return Promise.resolve();
+    if (!GameEngine.workers.available && typeof OffscreenCanvas === 'undefined') return cropHere(id);
+    return GameEngine.workers.run('image.crop', { src, crop: CROP, type: 'image/png' })
+      .then((b) => { if (b && b.size) portraits.set(id, URL.createObjectURL(b)); else return cropHere(id); }, () => cropHere(id));
+  };
+  const cropHere = (id) => new Promise((resolve) => {
     const src = UI.art('c_' + id); if (!src || typeof Image === 'undefined' || typeof document === 'undefined') { resolve(); return; }
     const img = new Image();
     img.onload = () => {
@@ -4371,7 +4381,7 @@ FAD.BUILD = '2.1.2-ad9de917';
    */
   UI.cardView = (id, width) => {
     const src = UI.cardArt(id); if (!src) return null;
-    return el('div.card-view', { style: { width: '100%', maxWidth: (width / 16) + 'rem' } }, el('img', { src, alt: 'Carta de ' + (MonsterCards.card(id) || { title: id }).title, draggable: 'false' }));
+    return el('div.card-view', { style: { width: '100%', maxWidth: (width / 16) + 'rem' } }, el('img', { loading: 'lazy', decoding: 'async', src, alt: 'Carta de ' + (MonsterCards.card(id) || { title: id }).title, draggable: 'false' }));
   };
 
   // ------------------------------------------------------------------ Bestiario (fad.ui.Bestiary)
@@ -4478,7 +4488,9 @@ FAD.BUILD = '2.1.2-ad9de917';
       this.canvas = el('canvas'); this.flashEl = el('div.board-flash');
       this.root.append(this.canvas, this.flashEl); this.tipObj = new UI.Tooltip(this.root); this.armedDoor = null;
       this.installInput();
-      this.ro = new ResizeObserver(() => this.repaint()); this.ro.observe(this.root);
+      // Al cambiar de tamaño se pinta en el mismo callback (después del diseño y antes del dibujado del navegador): cambiar el
+      // tamaño de un lienzo lo borra, y esperar al cuadro siguiente dejaba un cuadro vacío visible (parpadeo en Firefox).
+      this.ro = new ResizeObserver(() => { if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; } if (!this.held) this.paint(); }); this.ro.observe(this.root);
     }
     get game() { return this.app.game; }
     get table() { return this.app.table; }
@@ -4961,11 +4973,12 @@ FAD.BUILD = '2.1.2-ad9de917';
   // ------------------------------------------------------------------ ventana del dado grande (DiceWindow + DiceStage)
   UI.diceWindow = function (step, speed, done) {
     const rolls = step.cue.rolls, col = UI.cueColor(step.cue.kind);
-    const cv = el('canvas.dice-canvas'), total = el('div.dice-total'), lab = el('div.dice-label'), sheet = el('div.dice-sheet'), hint = el('div.dice-hint');
+    // Lienzo y contexto WebGL compartidos por todas las tiradas de la sesión (DiceRenderer.shared).
+    const renderer = E.Dice3D.DiceRenderer.shared(), cv = renderer.canvas; cv.className = 'dice-canvas';
+    const total = el('div.dice-total'), lab = el('div.dice-label'), sheet = el('div.dice-sheet'), hint = el('div.dice-hint');
     const left = el('div.dice-left', cv, lab, total), right = el('div.dice-right', el('div.dice-sheet-title', { text: 'PLANILLA' }), sheet);
     const content = el('div.dice-stage', { style: { '--kind': col } }, el('div.dice-bar'), el('div.dice-head', el('h2', { text: step.cue.title }), el('div.sub', { text: step.cue.sub || '' })), el('div.dice-main', left, right), hint);
     let idx = -1, rolling = false, finished = false, closed = false, scene = null, t0 = 0, raf = 0;
-    const renderer = new E.Dice3D.DiceRenderer(cv);
     const h = UI.modal({ content, cls: 'dice-modal', full: true, noClose: true, sticky: true, onClose: () => { closed = true; cancelAnimationFrame(raf); renderer.dispose(); done(); } });
     h.keys = (e) => { if (e.key === ' ' || e.key === 'ArrowRight') { advance(); return true; } if (e.key === 'Enter') { if (finished) close(); else revealAll(); return true; } if (e.key === 'Escape') { close(); return true; } return false; };
     content.addEventListener('pointerdown', () => advance());
@@ -5133,6 +5146,14 @@ FAD.BUILD = '2.1.2-ad9de917';
       // archivo anterior o se mezclaron archivos de entregas distintas, se avisa en pantalla.
       const eb = GameEngine.BUILD, gb = FAD.BUILD;
       if (eb && gb && eb !== gb) setTimeout(() => UI.toast('game-engine.js y game.js son de entregas distintas (' + eb + ' / ' + gb + '). Copien juntos los archivos de la misma entrega y recarguen con Ctrl+F5.', 'warn', 12000), 600);
+      // Trabajo anticipado en un momento ocioso (no compite con la interacción): síntesis de efectos y ambientes en el pool de
+      // workers y creación del contexto 3D de los dados con sus texturas. La primera tirada y el primer sonido ya no calculan
+      // nada en el hilo principal. Con poca memoria (navigator.deviceMemory ≤ 1 GB) los ambientes se sintetizan al usarse.
+      GameEngine.idle(() => {
+        const A = GameEngine.audio; A.prewarm(A.SOUNDS);
+        const mem = typeof navigator !== 'undefined' && navigator.deviceMemory;
+        if (!(mem && mem <= 1)) A.prewarmMoods(A.MOODS);
+      }).then(() => GameEngine.idle(() => { try { GameEngine.Dice3D.DiceRenderer.shared().prewarm(); } catch (e) { /* se crea en la primera tirada */ } }));
       GameEngine.device.onBack = () => { if (this.gameView) this.gameView.menu(this.gameView.header.querySelector('.tools .btn:last-child') || this.gameView.header, false); };
       GameEngine.device.onChange(() => { if (this.gameView) this.gameView.layout(true); });
       this.title();
@@ -6526,6 +6547,12 @@ label.fld { display: flex; flex-direction: column; gap: .2rem; font-size: .9em; 
 [data-device="phone"] .monster-sheet, [data-orient="portrait"] .monster-sheet { flex-direction: column; align-items: stretch; }
 [data-device="phone"] .monster-sheet .monster-card, [data-orient="portrait"] .monster-sheet .monster-card { flex: none; align-self: center; width: min(23.75rem, 100%); }
 .bestiary h3 { margin: 1rem 0 .375rem; }
+/* Listas largas con desplazamiento: content-visibility omite el diseño y el pintado de las filas fuera de la vista (las
+   visibles se ven igual); contain-intrinsic-size «auto» recuerda el alto real de cada fila ya dibujada para que la barra de
+   desplazamiento no salte. */
+.log > div { content-visibility: auto; contain-intrinsic-size: auto 1.4rem; }
+.sh-entry { content-visibility: auto; contain-intrinsic-size: auto 5rem; }
+.bestiary-cell { content-visibility: auto; contain-intrinsic-size: auto 18rem; }
 .pueblo h3 { margin: 1rem 0 .25rem; } .pueblo h3:first-of-type { margin-top: .75rem; } .pueblo p { margin: .25rem 0; }
 .pueblo-row { padding: .25rem 0; gap: .75rem; }
 .bestiary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; }

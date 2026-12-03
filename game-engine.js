@@ -380,6 +380,151 @@
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 
+// ==== workers.js
+/*
+ * workers.js — Reparto de carga del motor (GameEngine.workers y GameEngine.idle).
+ *
+ * GameEngine.workers: pool de Web Workers para cálculo puro (síntesis de audio, decodificación y recorte de imágenes) en
+ * otros núcleos del procesador. Cada tarea se registra con define(nombre, función, dependencias): la función debe ser
+ * autocontenida (sólo usa su argumento y las dependencias declaradas), porque se serializa con toString() para armar el
+ * script del worker. El mismo código corre en el hilo principal como respaldo, así el resultado es idéntico en ambos casos.
+ *
+ *  - Los workers se crean desde un blob: (funciona con la página abierta desde file://; la CSP declara worker-src blob:).
+ *  - Tamaño del pool: núcleos lógicos − 1 (uno queda para el hilo principal), entre 1 y 4. Se crean al primer uso.
+ *  - Respaldo: si el navegador no permite workers, si uno falla al crearse o si una tarea no responde en TIMEOUT_MS, la
+ *    tarea se ejecuta en el hilo principal. Una falla deshabilita el pool para el resto de la sesión.
+ *  - Los resultados ArrayBuffer / vistas tipadas / ImageBitmap se transfieren (sin copia) de vuelta al hilo principal.
+ *
+ * GameEngine.idle(fn): ejecuta fn cuando el hilo principal está libre (scheduler.postTask con prioridad «background»,
+ * requestIdleCallback o setTimeout, según lo que ofrezca el navegador). Para trabajo anticipado que no debe competir con
+ * la interacción.
+ */
+(function (E) {
+  'use strict';
+  const TASKS = new Map();           // nombre -> { fn, deps }
+  const TIMEOUT_MS = 8000;
+
+  const depSource = (deps) => Object.keys(deps || {}).map((k) => {
+    const v = deps[k];
+    return 'const ' + k + ' = ' + (typeof v === 'function' ? v.toString() : JSON.stringify(v)) + ';';
+  }).join('\n');
+
+  /** Objetos transferibles de un resultado (evita copiar búferes grandes entre hilos). */
+  function transferables(v) {
+    if (v == null) return [];
+    if (typeof ArrayBuffer !== 'undefined' && v instanceof ArrayBuffer) return [v];
+    if (ArrayBuffer.isView && ArrayBuffer.isView(v)) return [v.buffer];
+    if (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) return [v];
+    return [];
+  }
+
+  const W = E.workers = {
+    pool: [], disabled: false, seq: 0, pending: new Map(), built: false,
+    /** Cantidad de workers: núcleos lógicos − 1, entre 1 y 4. */
+    get size() { const n = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 2; return Math.max(1, Math.min(4, n - 1)); },
+    /** true si hay workers en uso (o se pueden crear). */
+    get available() { return !W.disabled && typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && !!URL.createObjectURL; },
+    /** Registra una tarea. Debe hacerse antes del primer run(); registrar después reconstruye el pool. */
+    define(name, fn, deps) {
+      TASKS.set(name, { fn, deps: deps || {} });
+      if (W.built) W.shutdown();
+    },
+    /** Ejecuta una tarea; devuelve una promesa con el resultado. */
+    run(name, payload) {
+      const t = TASKS.get(name);
+      if (!t) return Promise.reject(new Error('tarea desconocida: ' + name));
+      if (!W.available || !W.ensure()) return W.runHere(t, payload);
+      return new Promise((resolve, reject) => {
+        const id = ++W.seq, w = W.pick();
+        const timer = setTimeout(() => { if (W.pending.delete(id)) { w.busy--; W.runHere(t, payload).then(resolve, reject); } }, TIMEOUT_MS);
+        W.pending.set(id, { resolve, reject, timer, w, t, payload });
+        w.busy++;
+        try { w.worker.postMessage({ id, name, payload }); }
+        catch (e) { clearTimeout(timer); W.pending.delete(id); w.busy--; W.runHere(t, payload).then(resolve, reject); }
+      });
+    },
+    /**
+     * Respaldo en el hilo principal: la misma función registrada, que en este hilo ya ve sus dependencias por cierre léxico
+     * (sin eval ni Function, que la CSP prohíbe).
+     */
+    runHere(t, payload) {
+      // Cada tarea va en su propia tarea de fondo (no en una microtarea): si se piden varias seguidas, el navegador puede
+      // atender clics y dibujar entre una y otra en lugar de quedar bloqueado hasta terminarlas todas.
+      return new Promise((resolve, reject) => {
+        const go = () => { Promise.resolve().then(() => t.fn(payload)).then(resolve, reject); };
+        if (typeof scheduler !== 'undefined' && scheduler.postTask) scheduler.postTask(go, { priority: 'background' }).catch(go);
+        else setTimeout(go, 0);
+      });
+    },
+    pick() { let best = W.pool[0]; for (const w of W.pool) if (w.busy < best.busy) best = w; return best; },
+    ensure() {
+      if (W.built) return W.pool.length > 0;
+      W.built = true;
+      let url = null;
+      try {
+        const names = [...TASKS.keys()], deps = {};
+        for (const n of names) Object.assign(deps, TASKS.get(n).deps);
+        const src = "'use strict';\n" + depSource(deps) + '\nconst TASKS = {' + names.map((n) => JSON.stringify(n) + ': ' + TASKS.get(n).fn.toString()).join(',\n') + '};\n'
+          + 'const transferables = ' + transferables.toString() + ';\n'
+          + 'self.onmessage = async (e) => { const { id, name, payload } = e.data;'
+          + ' try { const value = await TASKS[name](payload); self.postMessage({ id, ok: true, value }, transferables(value)); }'
+          + ' catch (err) { self.postMessage({ id, ok: false, error: String(err && err.message || err) }); } };';
+        url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        for (let i = 0; i < W.size; i++) {
+          const worker = new Worker(url), slot = { worker, busy: 0 };
+          worker.onmessage = (e) => W.settle(e.data);
+          worker.onerror = (e) => { if (e && e.preventDefault) e.preventDefault(); W.fail(slot); };
+          W.pool.push(slot);
+        }
+      } catch (e) { W.disabled = true; W.shutdown(); }
+      if (url) setTimeout(() => URL.revokeObjectURL(url), 30000);
+      return W.pool.length > 0;
+    },
+    settle(m) {
+      const p = W.pending.get(m.id); if (!p) return;
+      W.pending.delete(m.id); clearTimeout(p.timer); p.w.busy--;
+      if (m.ok) p.resolve(m.value);
+      else W.runHere(p.t, p.payload).then(p.resolve, p.reject);   // la tarea falló en el worker: se intenta en el hilo principal
+    },
+    /** Un worker que no carga o se cae deshabilita el pool; lo pendiente se resuelve en el hilo principal. */
+    fail() {
+      W.disabled = true;
+      for (const [id, p] of W.pending) { clearTimeout(p.timer); W.pending.delete(id); W.runHere(p.t, p.payload).then(p.resolve, p.reject); }
+      W.shutdown();
+    },
+    shutdown() { for (const w of W.pool) { try { w.worker.terminate(); } catch (e) { /* ya cerrado */ } } W.pool = []; W.built = false; },
+  };
+
+  // ------------------------------------------------------------------ tarea genérica: decodificar y recortar una imagen
+  /**
+   * payload: { src (data: o blob: URL), crop: { x0, x1, y0, y1 } en fracciones del ancho y del alto, type ('image/png') }.
+   * Decodifica con createImageBitmap, recorta en un OffscreenCanvas (coordenadas truncadas a píxel entero) y codifica.
+   * Devuelve un Blob. Requiere OffscreenCanvas; si no existe, la tarea falla y quien la pide usa su propio camino.
+   */
+  async function cropImage(p) {
+    const res = await fetch(p.src), blob = await res.blob(), bm = await createImageBitmap(blob);
+    try {
+      const w = bm.width, h = bm.height, c = p.crop;
+      const x0 = Math.trunc(w * c.x0), x1 = Math.trunc(w * c.x1), y0 = Math.trunc(h * c.y0), y1 = Math.trunc(h * c.y1);
+      const oc = new OffscreenCanvas(x1 - x0, y1 - y0);
+      oc.getContext('2d').drawImage(bm, x0, y0, x1 - x0, y1 - y0, 0, 0, x1 - x0, y1 - y0);
+      return await oc.convertToBlob({ type: p.type || 'image/png' });
+    } finally { if (bm.close) bm.close(); }
+  }
+  W.define('image.crop', cropImage);
+
+  // ------------------------------------------------------------------ planificación en momentos ociosos
+  /** Ejecuta fn cuando el hilo principal está libre (prioridad de fondo). Devuelve una promesa con su resultado. */
+  E.idle = function (fn) {
+    const run = (r) => { try { r(fn()); } catch (e) { console.error(e); r(undefined); } };
+    return new Promise((r) => {
+      if (typeof scheduler !== 'undefined' && scheduler.postTask) scheduler.postTask(() => run(r), { priority: 'background' }).catch(() => run(r));
+      else if (typeof requestIdleCallback === 'function') requestIdleCallback(() => run(r), { timeout: 2000 });
+      else setTimeout(() => run(r), 50);
+    });
+  };
+})(GameEngine);
+
 // ==== ui.js
 /*
  * ui.js — Kit de interfaz del motor (GameEngine.ui): aplicación de paletas (variables CSS y colores derivados de los
@@ -455,13 +600,14 @@
   U.esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   U.clear = (n) => { if (n.replaceChildren) n.replaceChildren(); else while (n.firstChild) n.removeChild(n.firstChild); return n; };
   /**
-   * Trabajo diferido al próximo cuadro, agrupado por clave: varias llamadas en el mismo ciclo se resuelven en una sola. Sirve
-   * para lecturas de medidas (scrollHeight, offsetParent) que, hechas en medio de una reconstrucción, forzarían un cálculo de
-   * diseño síncrono por cada una.
+   * Trabajo diferido al final de la tarea en curso, agrupado por clave: varias llamadas durante una reconstrucción se resuelven
+   * en una sola. Sirve para lecturas de medidas (scrollHeight, offsetParent) que, hechas en medio de la reconstrucción,
+   * forzarían un cálculo de diseño síncrono por cada una. Se usa una microtarea y no requestAnimationFrame: corre antes de que
+   * el navegador dibuje, así nunca se ve un cuadro intermedio (botones sin su número que después cambian de ancho).
    */
   const frameJobs = new Map(); let frameRaf = 0;
   const runFrame = () => { frameRaf = 0; const jobs = [...frameJobs.values()]; frameJobs.clear(); for (const f of jobs) { try { f(); } catch (e) { console.error(e); E.errorLog.report(e, 'cuadro'); } } };
-  U.nextFrame = (key, fn) => { frameJobs.set(key, fn); if (!frameRaf) frameRaf = (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16))(runFrame); };
+  U.nextFrame = (key, fn) => { frameJobs.set(key, fn); if (!frameRaf) { frameRaf = 1; Promise.resolve().then(runFrame); } };
   /** Ejecuta ya un trabajo pendiente (p. ej. antes de atender una tecla que depende de él). */
   U.flushFrame = (key) => { const f = frameJobs.get(key); if (f) { frameJobs.delete(key); f(); } };
   /** Lleva una lista desplazable al final en el próximo cuadro (una sola lectura de diseño aunque se agreguen muchas filas). */
@@ -1136,9 +1282,12 @@
       this.canvas = canvas; this.gl = null; this.tex = {};
       try { this.gl = canvas.getContext('webgl', { antialias: true, alpha: false, premultipliedAlpha: false }) || canvas.getContext('experimental-webgl'); } catch (e) { this.gl = null; }
       if (this.gl) { try { this.init(); } catch (e) { console.warn('WebGL no disponible para los dados:', e); this.gl = null; } }
-      // Pérdida del contexto (GPU reiniciada, pestaña en segundo plano en móviles): se deja de dibujar en este lienzo en vez de
-      // emitir llamadas sobre un contexto inválido; la tirada siguiente crea un lienzo y un contexto nuevos.
-      this.lost = false; canvas.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); this.lost = true; });
+      // Pérdida del contexto (GPU reiniciada, pestaña en segundo plano): mientras dure no se emiten llamadas sobre un contexto
+      // inválido. preventDefault pide la restauración; al restaurarse se recrean programas, mallas y texturas. Como hay un solo
+      // contexto para toda la sesión (DiceRenderer.shared), la restauración no compite con otros contextos.
+      this.lost = false;
+      canvas.addEventListener('webglcontextlost', (ev) => { ev.preventDefault(); this.lost = true; });
+      canvas.addEventListener('webglcontextrestored', () => { try { this.tex = {}; this.init(); this.lost = false; } catch (e) { console.warn('No se pudo restaurar WebGL para los dados:', e); } });
       if (!this.gl) this.g2 = canvas.getContext('2d');
     }
     init() {
@@ -1214,7 +1363,24 @@
         g.restore();
       });
     }
-    dispose() { if (this.gl && !this.lost) { const ext = this.gl.getExtension('WEBGL_lose_context'); if (ext) ext.loseContext(); } }
+    /**
+     * Libera el contexto WebGL. No se usa con el renderizador compartido: Firefox y Chrome bloquean WebGL a la página (hasta
+     * reiniciar el navegador) cuando pierde muchos contextos, y crear y destruir uno por tirada llevaba a ese bloqueo.
+     */
+    dispose() { if (this === DiceRenderer._shared) return; if (this.gl && !this.lost) { const ext = this.gl.getExtension('WEBGL_lose_context'); if (ext) ext.loseContext(); } }
+    /**
+     * Renderizador único de la sesión: un lienzo y un contexto WebGL creados una vez y reutilizados en cada ventana de dados
+     * (el lienzo se mueve de una ventana a la siguiente). Evita la creación y pérdida repetida de contextos.
+     */
+    /**
+     * Crea de antemano las texturas de todos los estilos registrados (la compilación de shaders ya ocurre al construir).
+     * Se usa en un momento ocioso para que la primera tirada no pague ese costo.
+     */
+    prewarm() { if (!this.gl || this.lost) return; for (const k of Object.keys(STYLES)) { try { this.texture(k); } catch (e) { /* se crea al usarla */ } } }
+    static shared() {
+      if (!DiceRenderer._shared) DiceRenderer._shared = new DiceRenderer(document.createElement('canvas'));
+      return DiceRenderer._shared;
+    }
   }
 
   E.Dice3D = { DiceScene, DiceRenderer, STYLES, defineStyles(o) { Object.assign(STYLES, o); } };
@@ -1287,6 +1453,12 @@
     return b;
   }
 
+  // La síntesis es cálculo puro: corre en el pool de workers (otros núcleos) con exactamente el mismo código; las funciones se
+  // declaran como dependencias del script del worker. Sin workers, la misma tarea corre en el hilo principal.
+  const SYNTH_DEPS = { RATE, rng, buf, env, tone, noise, at, synth, musicLoop };
+  E.workers.define('audio.synth', (s) => synth(s), SYNTH_DEPS);
+  E.workers.define('audio.mood', (m) => musicLoop(m), SYNTH_DEPS);
+
   /** Reproductor de audio. Si el navegador no permite audio, calla sin fallar. */
   class Audio {
     constructor() { this.ctx = null; this.cache = new Map(); this.sound = true; this.musicOn = true; this.trackOn = true; this.pad = null; this.padMood = null; this.track = null; this.trackWanted = false; this.unavailable = false; }
@@ -1297,17 +1469,45 @@
       return this.ctx;
     }
     bufferOf(data) { const c = this.ctx, b = c.createBuffer(1, data.length, RATE); b.copyToChannel ? b.copyToChannel(data, 0) : b.getChannelData(0).set(data); return b; }
+    /**
+     * Prepara en segundo plano los efectos indicados (síntesis en el pool de workers). Se llama en momentos ociosos para que
+     * el primer uso de cada efecto suene sin demora y sin cálculo en el hilo principal.
+     */
+    prewarm(list) {
+      if (!this.samples) this.samples = new Map();
+      for (const s of list) if (!this.samples.has(s)) this.samples.set(s, E.workers.run('audio.synth', s).then((d) => { this.samples.set(s, d); return d; }, () => { this.samples.delete(s); return null; }));
+    }
+    /** Muestras del efecto: ya calculadas (Float32Array), en cálculo (promesa) o null si no se pidieron. */
+    sampleOf(s) { const v = this.samples && this.samples.get(s); return v || null; }
     play(s) {
       if (!this.sound) return; const c = this.ensure(); if (!c) return;
-      try { let b = this.cache.get(s); if (!b) { b = this.bufferOf(synth(s)); this.cache.set(s, b); } const src = c.createBufferSource(); src.buffer = b; const g = c.createGain(); g.gain.value = s === 'CLICK' ? 0.5 : 0.9; src.connect(g); g.connect(this.master); src.start(); } catch (e) { /* sin audio */ }
+      let b = this.cache.get(s);
+      if (!b) {
+        const ready = this.sampleOf(s);
+        // Efecto todavía en cálculo en un worker: suena apenas llega. Sin preparar: se sintetiza aquí (mismo resultado).
+        if (ready && typeof ready.then === 'function') { ready.then((d) => { if (d && !this.cache.has(s) && this.ctx) { this.cache.set(s, this.bufferOf(d)); this.play(s); } }); return; }
+        b = this.bufferOf(ready || synth(s)); this.cache.set(s, b);
+      }
+      try { const src = c.createBufferSource(); src.buffer = b; const g = c.createGain(); g.gain.value = s === 'CLICK' ? 0.5 : 0.9; src.connect(g); g.connect(this.master); src.start(); } catch (e) { /* sin audio */ }
     }
     setMood(m) {
       if (this.trackWanted) return;
       if (!this.musicOn) { this.stopMusic(); return; }
       if (m === this.padMood && this.pad) return;
       const c = this.ensure(); if (!c) return;
-      this.stopMusic();
-      try { const src = c.createBufferSource(); src.buffer = this.bufferOf(musicLoop(m)); src.loop = true; const g = c.createGain(); g.gain.value = 0.2; src.connect(g); g.connect(this.master); src.start(); this.pad = { src, g }; this.padMood = m; } catch (e) { /* sin audio */ }
+      // Bucle del ánimo: se sintetiza una vez en un worker y se guarda (8 s a 22 050 Hz ≈ 700 KB por ánimo). El ambiente
+      // anterior sigue sonando hasta que el nuevo está listo; si llega cuando el ánimo ya cambió, queda guardado.
+      if (!this.moods) this.moods = new Map();
+      const have = this.moods.get(m);
+      if (!have) { this.padWanted = m; this.moods.set(m, E.workers.run('audio.mood', m).then((d) => { this.moods.set(m, d); if (this.padWanted === m && !this.trackWanted && this.musicOn) { this.padMood = null; this.setMood(m); } return d; }, () => { this.moods.delete(m); return null; })); return; }
+      if (typeof have.then === 'function') { this.padWanted = m; return; }
+      this.padWanted = m; this.stopMusic();
+      try { const src = c.createBufferSource(); src.buffer = this.bufferOf(have); src.loop = true; const g = c.createGain(); g.gain.value = 0.2; src.connect(g); g.connect(this.master); src.start(); this.pad = { src, g }; this.padMood = m; } catch (e) { /* sin audio */ }
+    }
+    /** Prepara en segundo plano los bucles de los ánimos indicados (pool de workers). */
+    prewarmMoods(list) {
+      if (!this.moods) this.moods = new Map();
+      for (const m of list) if (!this.moods.has(m)) this.moods.set(m, E.workers.run('audio.mood', m).then((d) => { this.moods.set(m, d); return d; }, () => { this.moods.delete(m); return null; }));
     }
     stopMusic() { if (this.pad) { try { this.pad.src.stop(); } catch (e) { /* ya detenida */ } this.pad = null; this.padMood = null; } }
     /** Pista de música (archivo de audio en this.trackUrl) en bucle; reemplaza a los ambientes mientras suena. */
@@ -1329,6 +1529,9 @@
     trackPlaying() { return this.trackWanted; }
   }
   E.audio = new Audio();
+  /** Catálogo de efectos y ánimos que el motor sabe sintetizar (para prepararlos de antemano con prewarm/prewarmMoods). */
+  E.audio.SOUNDS = Object.freeze(['DICE', 'HIT', 'MISS', 'SPELL', 'DOOR', 'TRAP', 'TREASURE', 'DEATH', 'VICTORY', 'LEVEL', 'TURN', 'FIREBALL', 'LIGHTNING', 'SLEEP', 'BLESSING', 'PROTECT', 'ESCAPE', 'POTION', 'RAGE', 'SLASH', 'ARROW', 'TRAP_ALARM', 'COINS', 'HEAL', 'CLICK']);
+  E.audio.MOODS = Object.freeze(['CALM', 'TENSION', 'DANGER', 'COMBAT', 'MAGIC', 'TREASURE', 'VICTORY', 'DEATH']);
 })(globalThis.GameEngine);
 
 // ==== styles.js
@@ -1455,4 +1658,4 @@ label.toggle { display: flex; gap: .5rem; align-items: flex-start; margin: .3rem
 .ge-reduced-motion *, .ge-reduced-motion *::before { animation: none !important; transition: none !important; }
 `);
 })(globalThis.GameEngine);
-GameEngine.BUILD = '2.1.2-ad9de917';
+GameEngine.BUILD = '2.1.2-e1c155a0';
