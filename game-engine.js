@@ -1455,4 +1455,4 @@ label.toggle { display: flex; gap: .5rem; align-items: flex-start; margin: .3rem
 .ge-reduced-motion *, .ge-reduced-motion *::before { animation: none !important; transition: none !important; }
 `);
 })(globalThis.GameEngine);
-GameEngine.BUILD = '2.1.1-054652ad';
+GameEngine.BUILD = '2.1.2-ad9de917';

@@ -1,5 +1,5 @@
 /*
- * Four Against Darkness · Mesa digital 2.1.1 — el juego: reglas, mesa, Narrador, guardado y pantallas (usa game-engine.js).
+ * Four Against Darkness · Mesa digital 2.1.2 — el juego: reglas, mesa, Narrador, guardado y pantallas (usa game-engine.js).
  * Autor: ThanaJAD. Basado en el libro base (Core) de Four Against Darkness, de Andrea Sfiligoi (Ganesha Games). Proyecto de aficionado, no oficial.
  * Archivo generado por tools/build.py a partir de js/game/*.js.
  */
@@ -16,7 +16,7 @@
   const FAD = root.FAD = Object.create(E);
   FAD.UI = Object.create(E.ui || {});
 })(typeof globalThis !== 'undefined' ? globalThis : window);
-FAD.BUILD = '2.1.1-054652ad';
+FAD.BUILD = '2.1.2-ad9de917';
 
 // ==== recursos del juego: retratos de héroes (8), cartas de enemigos (24) y fuentes OFL (Cinzel, Alegreya Sans)
 (function (FAD) {
@@ -275,7 +275,7 @@ FAD.BUILD = '2.1.1-054652ad';
       m('hobgoblins', 'Hobgoblins', Kind.MINION, 'd6', 4, 1, 1, 1, 1, 0, 1, [], '1:FLO;2-3:BRIBE10;4-5:FIGHT;6:FTD'),
       m('orcs', 'Orcos', Kind.MINION, 'd6+1', 4, 1, 1, 1, 0, 0, 1, ['SPELL_MORALE', 'NO_MAGIC', 'ORC', 'HATED_BY_ELF'], '1-2:BRIBE10;3-5:FIGHT;6:FTD'),
       m('trolls', 'Trolls', Kind.MINION, 'd3', 5, 1, 1, 1, 0, 0, 1, ['REGEN', 'TROLL', 'HATED_BY_DWARF'], '1-2:FIGHT;3-6:FTD'),
-      m('fungi', 'Funjis', Kind.MINION, '2d6', 3, 1, 1, 1, 0, 0, 1, ['POISON3_HALFLING'], '1-2:BRIBED6;3-6:FIGHT')],
+      m('fungi', 'Fungis', Kind.MINION, '2d6', 3, 1, 1, 1, 0, 0, 1, ['POISON3_HALFLING'], '1-2:BRIBED6;3-6:FIGHT')],
     BOSSES: [
       m('mummy', 'Momia', Kind.BOSS, '1', 5, 4, 2, 1, 2, 0, 1, ['UNDEAD', 'NO_MORALE', 'FIREBALL_PLUS2', 'MUMMY_CONTAGION'], '1-6:FIGHT'),
       m('orcbrute', 'Orco brutal', Kind.BOSS, '1', 5, 5, 2, 1, 1, 0, 1, ['NO_MAGIC_2D6', 'ORC', 'HATED_BY_ELF'], '1:BRIBET50;2-5:FIGHT;6:FTD'),
@@ -751,7 +751,7 @@ FAD.BUILD = '2.1.1-054652ad';
   const Phase = mkEnum(['SETUP', 'EXPLORE', 'ENCOUNTER', 'COMBAT', 'GAME_OVER']);
   const Outcome = mkEnum(['NONE', 'VICTORY', 'DEFEAT', 'RETREAT']);
   /** Acciones de un héroe en su turno. LANTERN = recoger la linterna caída (FAQ p.85); ENTITY = invocar la entidad espiritual (p.71-72). */
-  const Act = mkEnum(['AUTO', 'ATTACK', 'SPELL', 'HEAL', 'RAGE', 'CHOP', 'SWAP', 'POTION', 'LANTERN', 'ENTITY', 'SHIELD', 'FREE']);
+  const Act = mkEnum(['AUTO', 'ATTACK', 'SPELL', 'HEAL', 'RAGE', 'CHOP', 'SWAP', 'POTION', 'LANTERN', 'ENTITY', 'SHIELD', 'FREE', 'LOOT']);
   class Action {
     constructor(type, spell, target, weapon) { this.type = type; this.spell = spell || null; this.target = target; this.weapon = weapon; Object.freeze(this); }
     static auto() { return new Action(Act.AUTO, null, -1, -1); }
@@ -1699,7 +1699,15 @@ FAD.BUILD = '2.1.1-054652ad';
       this.carrying.set(dead, carrier);
       const c = this.party[carrier];
       this.logLine('Caídos', c.name + ' carga el cuerpo de ' + this.party[dead].name + ': va a la retaguardia y será golpeado automáticamente (p.56).');
-      if (carrier < 2 && this.party.length > 2) { let rear = this.party.length - 1; if (rear === carrier) rear--; this.swapIdx(carrier, rear); }
+      // p.56: el portador queda en la retaguardia (posición 3 o 4). Se intercambia con el último héroe en pie de la
+      // retaguardia que no cargue otro cuerpo; sólo si no hay ninguno se usa un puesto ocupado por un caído. Así el cadáver
+      // nunca pasa al frente mientras quede un vivo que pueda ocupar ese lugar.
+      if (carrier < 2 && this.party.length > 2) {
+        let rear = -1;
+        for (let k = this.party.length - 1; k >= 2 && rear < 0; k--) if (this.party[k].alive() && !this.isCarrier(k)) rear = k;
+        for (let k = this.party.length - 1; k >= 2 && rear < 0; k--) if (k !== dead && !this.isCarrier(k)) rear = k;
+        if (rear >= 0) this.swapIdx(carrier, rear);
+      }
       this.exploreMenu();
     }
     // ---- B9 (p.70): armería
@@ -2134,8 +2142,13 @@ FAD.BUILD = '2.1.1-054652ad';
     },
     heroDies(h, src) {
       h.dead = true; h.life = 0;
-      this.cue(Cue.Kind.DEATH, h.name + ' ha caído', 'por ' + src, this.party.indexOf(h));
+      this.cue(Cue.Kind.DEATH, h.name + ' ha caído', 'por ' + src + (this.livingCount() > 0 ? ' · su cuerpo se puede cargar para el rito (p.56)' : ''), this.party.indexOf(h));
       this.logLine('Muerte', h.name + ' (' + h.cls.label + ') muere por ' + src + '.');
+      // p.56: aviso de las opciones sobre el cuerpo, que de otro modo sólo aparecen en los menús.
+      if (this.livingCount() > 0)
+        this.logLine('Caídos', 'El cuerpo de ' + h.name + ' se puede cargar para sacarlo de la mazmorra y pedir a la iglesia el rito de resurrección ('
+          + Game.RESURRECTION_COST + ' gp, d6 ≤ nivel ' + h.level + '): opción «Cargar el cuerpo» fuera de combate; quien lo carga va a la retaguardia y no se defiende.'
+          + (this._phase === Phase.COMBAT ? ' En combate, un compañero puede tomar sus pergaminos, pociones, armas y escudo renunciando a su ataque.' : '') + ' (p.56)');
       const idx = this.party.indexOf(h);
       for (const o of this.party) if (o.alive() && h.clues > 0 && o !== h) { o.clues += h.clues; h.clues = 0; break; }
       if (idx === this.lanternBearer_) {
@@ -2765,6 +2778,7 @@ FAD.BUILD = '2.1.1-054652ad';
   const { Spell, Quest, Chaos } = Tables;
   const { Phase, Act, Action, End } = Game;
 
+  const combatLootable = (it) => it.type === Item.Type.SCROLL || it.type === Item.Type.HEALING_POTION || it.type === Item.Type.HOLY_WATER || it.magical();
   Object.assign(Game.prototype, {
     initPart3() { this.poisonedThisFight = new Set(); this.firstOrder = []; },
 
@@ -2779,6 +2793,44 @@ FAD.BUILD = '2.1.1-054652ad';
       const r = this.res.attackBoss(mod, 4);
       if (r.hit) { this.prisoner = 3; this.logLine('Secreto', h.name + ' rompe la cadena del prisionero (' + r.total + ' contra nivel 4, p.73): hay que sacarlo con vida de la mazmorra.'); }
       else this.logLine('Secreto', h.name + ' no logra romper la cadena (' + r.total + ' contra nivel 4, p.73).');
+    },
+    // ---- p.56: en combate, un compañero puede tomar del cuerpo de un caído pergaminos, pociones, agua bendita, armas, escudo
+    // y objetos mágicos renunciando a su ataque del turno. Es la única excepción a la prohibición de intercambiar equipo en
+    // combate (FAQ p.83). Armadura, oro, gemas y joyas quedan en el cuerpo.
+    shieldTakeable(from, to) { return from.shield && !to.shield && to.cls.shield && Game.build(from.cls) === Game.build(to.cls); },
+    weaponTakeable(to, w, extraSlots) { return Game.canWield(to.cls, w) && to.weapons.reduce((s, x) => s + x.slots(), 0) + extraSlots + w.slots() <= 3; },
+    /** Caídos cuyo cuerpo sigue en la sala del combate (ni cargado fuera ni abandonado). */
+    fallenHere() {
+      const l = [];
+      for (let d = 0; d < this.party.length; d++) { const h = this.party[d]; if (h.dead && !h.petrified && !this.bodiesOut.has(d) && h.lootLeftAt < 0) l.push(d); }
+      return l;
+    },
+    /** true si looter puede tomar algo del cuerpo de dead en este turno de combate (p.56). */
+    canLootFallen(looter, dead) {
+      if (this._phase !== Phase.COMBAT || looter === dead || looter < 0 || dead < 0 || looter >= this.party.length || dead >= this.party.length) return false;
+      const a = this.party[looter], d = this.party[dead];
+      if (!a.active() || !this.fallenHere().includes(dead)) return false;
+      for (const it of d.items) if (combatLootable(it)) return true;
+      for (const w of d.weapons) if (this.weaponTakeable(a, w, 0)) return true;
+      return this.shieldTakeable(d, a);
+    },
+    lootFallenImpl(looter, dead) {
+      if (!this.canLootFallen(looter, dead)) return false;
+      const a = this.party[looter], d = this.party[dead], got = [];
+      // Recorrido con índice y borrado en el lugar, igual que Iterator.remove de Java (conserva el orden de lo que queda).
+      for (let k = 0; k < d.items.length;) { const x = d.items[k]; if (combatLootable(x)) { d.items.splice(k, 1); a.items.push(x); got.push(x.name); } else k++; }
+      let added = 0;
+      for (let k = 0; k < d.weapons.length;) { const w = d.weapons[k]; if (this.weaponTakeable(a, w, added)) { d.weapons.splice(k, 1); a.weapons.push(w); added += w.slots(); got.push(w.name()); } else k++; }
+      // Igualdad por valor (las armas son registros en Java): si queda otra arma igual a la empuñada, la mano no cambia.
+      if (FAD.indexOfEq(d.weapons, d.weapon) < 0) d.weapon = d.weapons.length ? d.weapons[0] : null;
+      if (this.shieldTakeable(d, a)) {
+        // El escudo se toma colgado a la espalda: embrazarlo cuesta otro ataque (p.80).
+        a.shield = true; a.shieldOnBack = true; a.shieldOfWarning = d.shieldOfWarning;
+        d.shield = false; d.shieldOnBack = false; d.shieldOfWarning = false;
+        got.push('escudo (a la espalda)');
+      }
+      this.logLine('Caídos', a.name + ' renuncia a su ataque y toma del cuerpo de ' + d.name + ': ' + got.join(', ') + ' (p.56).');
+      return true;
     },
     initPart4() { }, initPart5() { },
 
@@ -2937,6 +2989,7 @@ FAD.BUILD = '2.1.1-054652ad';
           else this.melee(i, false);
           break;
         case Act.FREE: if (this.prisonerChainedHere()) this.breakChain(h); else this.melee(i, false); break;
+        case Act.LOOT: if (!this.lootFallenImpl(i, a.target)) this.melee(i, false); break;
         case Act.SWAP: { const k = a.weapon; if (k >= 0 && k < h.weapons.length) { h.weapon = h.weapons[k]; this.logLine('Combate', h.name + ' cambia a ' + h.weapon.name() + ' (gasta su turno).'); } break; }
         case Act.AUTO: this.melee(i, false); break;
       }
@@ -4095,13 +4148,13 @@ FAD.BUILD = '2.1.1-054652ad';
   FAD.HeroStore = HeroStore;
 
   FAD.AppInfo = {
-    NAME: 'Four Against Darkness — Mesa digital', VERSION: '2.1.1', AUTHOR: 'ThanaJAD',
+    NAME: 'Four Against Darkness — Mesa digital', VERSION: '2.1.2', AUTHOR: 'ThanaJAD',
     CREDITS: 'Basada en el libro base (Core, edición clásica 2016) de Four Against Darkness, de Andrea Sfiligoi (Ganesha Games).\n'
       + 'Proyecto de aficionado, no oficial. Las ilustraciones de héroes y monstruos provienen del libro base y se usan para esta copia personal;\n'
       + 'quien distribuya la aplicación debe contar con los derechos o retirar las ilustraciones incrustadas en game.js (la app funciona igual con íconos dibujados).\n'
       + 'Música de combate: «Heroes» (Masterplan), archivo aportado por el usuario para su uso personal; los derechos pertenecen a sus titulares.\n'
       + 'Tipografías incluidas: Alegreya Sans (Juan Pablo del Peral, Huerta Tipográfica) y Cinzel (Natanael Gama), ambas con licencia SIL OFL 1.1.\n'
-      + 'Versión web: HTML5 + JavaScript puro + WebGL + CSS, portada del original en Java 1.3.2.',
+      + 'Versión web: HTML5 + JavaScript puro + WebGL + CSS, portada del original en Java 1.3.3.',
     title() { return this.NAME + ' · v' + this.VERSION; },
   };
 })(globalThis.FAD);
@@ -5469,7 +5522,7 @@ FAD.BUILD = '2.1.1-054652ad';
         else top.append(el('b', { text: 'Maneja: ' + this.ownerLabel(this.owner[i]), style: { color: this.ownerColor(this.owner[i]) } }));
         c.append(UI.portrait(UI.heroArt(this.classes[i]), this.classes[i].label[0], 64), top);
         if (this.fallen[i] != null) {
-          c.append(el('b.bad', { text: 'Caído · ' + this.fallen[i].summary() }), el('p.sub', { text: this.tryRes[i] ? 'Se pedirá el rito de resurrección al partir: 1000 gp del grupo, d6 ≤ nivel ' + this.fallen[i].level + ' (p.56). Si falla o no alcanza el oro, lo reemplaza un recluta de nivel 1 de la clase elegida abajo (p.57).' : 'Recibe sepultura: lo reemplaza un recluta de nivel 1 (p.57).' }),
+          c.append(el('b.bad', { text: 'Caído · ' + this.fallen[i].summary() }), el('p.sub', { text: this.tryRes[i] ? 'Al continuar se abre el Pueblo: ahí se decide pagar el rito de resurrección (1000 gp del grupo, d6 ≤ nivel ' + this.fallen[i].level + ', p.56) y se ve la tirada. Si no se pide, falla o no alcanza el oro, lo reemplaza un recluta de nivel 1 de la clase elegida abajo (p.57).' : 'Recibe sepultura: lo reemplaza un recluta de nivel 1 (p.57).' }),
             el('div.row', UI.btn('Intentar resurrección', () => { this.tryRes[i] = true; this.build(); }, { primary: this.tryRes[i] }), UI.btn('Reemplazar por un recluta', () => { this.tryRes[i] = false; this.build(); }, { primary: !this.tryRes[i] })), el('p.sub', { text: 'Clase del recluta:' }), chips(i));
         } else if (this.vet[i] != null) {
           c.append(el('b.accent', { text: 'Veterano · ' + this.vet[i].summary() }));
@@ -5499,6 +5552,17 @@ FAD.BUILD = '2.1.1-054652ad';
     }
     cycleOwner(h) { const cyc = []; for (let p = 0; p < this.humans; p++) cyc.push(p); if (this.mode === 'WITH_CPU') cyc.push(-1); const idx = cyc.indexOf(this.owner[h]); this.owner[h] = cyc[(idx + 1) % cyc.length]; }
     // ------------------------------------------------------------------ 4. tienda
+    /** Reemplaza por reclutas a los caídos que siguen muertos tras el Pueblo y abre la tienda con el resumen. */
+    enterShop(g) {
+      let res = '';
+      for (let i = 0; i < g.party.length; i++) if (g.party[i].dead) {
+        const d = g.party[i], tried = g.resurrectionTried(i), afford = g.spendable() >= g.resurrectionCost(i);
+        g.replaceFallen(i, 'Recluta ' + (i + 1), this.classes[i]);
+        res += d.name + (tried ? ': el rito falló; ' : afford ? ': no se pidió el rito; ' : ': no alcanzó el oro; ') + 'entra un recluta. ';
+      }
+      for (let i = 0; i < g.party.length; i++) if (g.resurrectionTried(i) && !g.party[i].dead) res += g.party[i].name + ' vuelve a la vida. ';
+      this.game = g; this.picks = [[], [], [], []]; this.shopHero = 0; this.shopMsg = res.trim(); this.shopOk = !this.shopMsg.includes('recluta'); this.step = 3; this.build();
+    }
     toShop(retry) {
       const cfg = this.cfg;
       if (!retry) { this.seedValue = UI.seedFrom(cfg.seed); this.store = []; cfg.asker.queue.length = 0; }
@@ -5513,14 +5577,11 @@ FAD.BUILD = '2.1.1-054652ad';
           else g.addHero(this.fallen[i] != null ? 'Recluta ' + (i + 1) : this.hName(i), this.classes[i], this.owner[i]);
         }
         if (this.carry != null) { try { g.applyCampaign(this.carry); } catch (ex) { if (ex instanceof UI.NeedInput) throw ex; this.carry = null; } }
-        let res = '';
-        for (let i = 0; i < g.party.length; i++) if (g.party[i].dead) {
-          const d = g.party[i];
-          if (g.canResurrect(i)) g.resurrect(i);
-          if (d.dead) { const tried = g.resurrectionTried(i); g.replaceFallen(i, 'Recluta ' + (i + 1), this.classes[i]); res += d.name + (tried ? ': el rito falló; ' : ': no alcanzó el oro; ') + 'entra un recluta. '; }
-          else res += d.name + ' vuelve a la vida. ';
-        }
-        this.game = g; this.picks = [[], [], [], []]; this.shopHero = 0; this.shopMsg = res.trim(); this.shopOk = !this.shopMsg.includes('recluta'); this.step = 3; this.build();
+        // Caídos (p.56-57): el rito es una decisión del jugador y se pide en el Pueblo, donde se ve la tirada. Los que siguen
+        // caídos al salir del Pueblo (sin pedirlo, sin oro o con el rito fallido) se reemplazan por un recluta de nivel 1.
+        let anyRite = false; for (let i = 0; i < g.party.length; i++) if (g.canResurrect(i)) anyRite = true;
+        if (anyRite) UI.pueblo(this.app, { g }, { shopLabel: 'Ir a la tienda', onClose: (ng) => this.enterShop(ng) });
+        else this.enterShop(g);
       } catch (e) {
         if (!(e instanceof UI.NeedInput)) { console.error(e); UI.alert('Preparación', 'No se pudo preparar la partida: ' + e.message); return; }
         // Se descartan los valores que el intento fallido llegó a anotar más allá de lo respondido: el nuevo intento los vuelve a consumir.
@@ -5606,6 +5667,83 @@ FAD.BUILD = '2.1.1-054652ad';
   }
   UI.SetupView = SetupView;
 
+  // ================================================================== PUEBLO (PuebloDialog de Java)
+  /**
+   * Pueblo: lo que el CORE resuelve entre partidas, reunido en una pantalla. Oro del grupo (p.19), iglesia con el rito de
+   * resurrección (p.22, p.56-57), Bendición (p.20), Símbolo Sagrado (p.51) y acceso a la tienda (p.19). Cada fila de la
+   * iglesia indica por qué una acción no está disponible. Las acciones pasan por la API pública del motor: quedan en el diario
+   * y se reproducen igual al cargar la partida.
+   *
+   * holder.g es la partida (puede reemplazarse al reconstruirla en el modo soporte). opts: shopLabel (botón de la tienda; sin
+   * onShop sólo cierra), onShop (acción al cerrar con ese botón) y onClose (al cerrar de cualquier forma, antes de onShop).
+   */
+  UI.pueblo = function (app, holder, opts) {
+    const th = UI.th; let last = null, goShop = false;
+    const body = el('div.pueblo');
+    const blockReason = (g, i) => {
+      const h = g.party[i];
+      if (g.resurrectionTried(i)) return 'el rito ya se intentó y falló: perdido para siempre';
+      if (!g.bodyRecovered(i)) return h.lootLeftAt >= 0 ? 'el cuerpo quedó abandonado en la mazmorra (p.66)' : 'el cuerpo quedó en la mazmorra: hay que cargarlo hasta la salida (p.56)';
+      if (g.spendable() < g.resurrectionCost(i)) return 'faltan ' + (g.resurrectionCost(i) - g.spendable()) + ' gp';
+      if (!g.canResurrect(i)) return 'ahora no se puede pedir el rito';
+      return null;
+    };
+    const lastChurch = (g) => { const l = g.log(); for (let k = l.length - 1; k >= 0; k--) { const x = l[k]; if (x.cat === 'Iglesia' && (x.text.includes('vuelve a la vida') || x.text.includes('fracasa'))) return x.text; } return null; };
+    const section = (t) => el('h3', { text: t, style: { color: th.accent } });
+    const text = (t) => el('p.sub', { text: t });
+    /** Acción de la iglesia: el rito tira un dado, que en el modo soporte puede pedirse al jugador (se reconstruye y se repite). */
+    const act = (fn, after) => {
+      try { fn(holder.g); after(); fill(); }
+      catch (ex) {
+        if (!(ex instanceof UI.NeedInput)) { console.error(ex); UI.alert('Iglesia', ex.message); return; }
+        holder.g = app.rebuildFromJournal(holder.g);
+        UI.askSupport(ex.req, app.cfg.supportFlags, (v) => { app.cfg.asker.queue.push(v); act(fn, after); });
+      }
+    };
+    const row = (label, color, btn) => el('div.row.between.pueblo-row', el('span', { style: { color } }, ...label), btn || null);
+    function fill() {
+      const g = holder.g; UI.clear(body);
+      body.append(text('Entre partidas el grupo vuelve al pueblo: la iglesia local atiende a los caídos y a los malditos, y la tienda compra y vende equipo (p.19, p.22).'));
+      // ---- oro del grupo (p.19: el oro se pasa entre personajes fuera de combate, así que el grupo paga en común)
+      body.append(section('Oro del grupo (p.19)'));
+      const each = g.party.filter(h => h.alive()).map(h => h.name + ': ' + h.gold + ' gp').join(' · ');
+      body.append(el('p.sub', { text: (each || 'Nadie en pie.') }), el('p', el('b', { text: 'Disponible para el grupo: ' + g.spendable() + ' gp.' }), ' El oro se junta entre los héroes para pagar.'));
+      // ---- iglesia: resurrección (p.22, p.56-57)
+      body.append(section('Iglesia · rito de resurrección (p.56-57)'),
+        text('Requiere el cuerpo fuera de la mazmorra y ' + Game.RESURRECTION_COST + ' gp. Se tira d6: con un resultado igual o menor que el nivel del héroe, vuelve a la vida. Si falla, el oro se pierde y el héroe queda perdido para siempre: lo reemplaza un recluta de nivel 1. Un solo intento.'));
+      const fallen = []; g.party.forEach((h, i) => { if (h.dead) fallen.push(i); });
+      if (!fallen.length) body.append(text('No hay caídos.'));
+      for (const i of fallen) {
+        const h = g.party[i], why = blockReason(g, i);
+        const st = why != null ? why : 'd6 ≤ ' + h.level + ' (' + Math.min(h.level, 6) + ' en 6)' + (g.churchPays(i) ? ' · la iglesia paga el rito a cambio del símbolo sagrado (p.51)' : '');
+        body.append(row([el('b', { text: h.name }), ' (' + h.cls.label + ' nivel ' + h.level + ') · ' + st], g.resurrectionTried(i) ? th.bad : why != null ? th.sub : th.text,
+          why == null ? UI.btn(g.churchPays(i) ? 'Entregar el símbolo y pedir el rito' : 'Pagar el rito (' + Game.RESURRECTION_COST + ' gp)', () => act((gg) => gg.resurrect(i), () => { last = lastChurch(holder.g); }), { primary: true }) : null));
+      }
+      if (last != null) body.append(el('p', el('b', { text: last, style: { color: last.includes('vuelve a la vida') ? th.good : th.bad } })));
+      // ---- iglesia: Bendición (p.20)
+      const afflicted = []; g.party.forEach((h, i) => { if (!h.dead && (h.cursed || h.petrified)) afflicted.push(i); });
+      body.append(section('Iglesia · Bendición (p.20)'), text('Por ' + Game.CHURCH_BLESSING_COST + ' gp la iglesia libra a un héroe de una maldición o de la piedra.'));
+      if (!afflicted.length) body.append(text('Nadie la necesita.'));
+      for (const i of afflicted) {
+        const h = g.party[i];
+        const st = (h.petrified ? 'petrificado' : 'maldito') + (g.canChurchBless(i) ? '' : g.spendable() < Game.CHURCH_BLESSING_COST ? ' · faltan ' + (Game.CHURCH_BLESSING_COST - g.spendable()) + ' gp' : ' · sólo al volver de la aventura');
+        body.append(row([el('b', { text: h.name }), ' · ' + st], th.text, g.canChurchBless(i) ? UI.btn('Bendecir (' + Game.CHURCH_BLESSING_COST + ' gp)', () => act((gg) => gg.churchBlessing(i), () => { last = null; }), { primary: true }) : null));
+      }
+      // ---- símbolo sagrado (p.51)
+      let holderHero = null; for (const h of g.party) if (!h.dead && h.lootLeftAt < 0 && h.firstItem(FAD.Item.Type.HOLY_SYMBOL) != null) holderHero = h;
+      if (holderHero != null) body.append(section('Iglesia · Símbolo Sagrado de Curación (p.51)'), text('Lo lleva ' + holderHero.name + '. Si el clérigo muere, entregar el símbolo junto con su cuerpo hace que la iglesia pague el rito. Sin usar, se vende por 700 gp en la tienda.'));
+      // ---- tienda (p.19)
+      body.append(section('Tienda (p.19)'), text('El equipo se compra y se vende antes de cada aventura: la tienda abre al preparar la próxima partida de la campaña.'));
+      UI.numberKeys(body);
+    }
+    fill();
+    const buttons = [];
+    if (opts.shopLabel) buttons.push({ label: opts.shopLabel, primary: true, onClick: () => { goShop = true; } });
+    buttons.push({ label: 'Cerrar', primary: !opts.shopLabel });
+    UI.modal({ title: 'Pueblo · entre aventuras', content: body, wide: true, buttons,
+      onClose: () => { if (opts.onClose) opts.onClose(holder.g); if (goShop && opts.onShop) opts.onShop(holder.g); } });
+  };
+
   // ================================================================== RESULTADOS
   class ResultsView {
     constructor(app, g, t) { this.app = app; this.g = g; this.t = t; this.root = el('div.results-screen'); this.build(); }
@@ -5617,20 +5755,20 @@ FAD.BUILD = '2.1.1-054652ad';
       const rows = [['Héroes supervivientes', s.survivors + ' de ' + s.heroes], ['Oro', s.gold + ' gp'], ['Gemas y joyas', s.gems + ' gp'], ['Botín total', s.total + ' gp'], ['Salas exploradas', s.rooms], ['Monstruos abatidos', s.monstersSlain], ['Jefes derrotados', s.bossesDefeated], ['Subidas de nivel', s.levelUps], ['Rondas de combate', s.rounds], ['Campaña', 'aventura ' + g.adventureNumber() + ' · esbirros ' + g.minionTally() + '/10 (p.44)']];
       const tb = el('div.stat-table'); for (const [a, b] of rows) tb.append(el('span.sub', { text: a }), el('b', { text: String(b) })); c.append(tb);
       if (s.outcome === Game.Outcome.RETREAT) c.append(el('div.para.sub', el('b', { text: 'Retirarse a tiempo es válido.' }), ' No hay penalización mecánica directa sobre los personajes: la mazmorra se da por perdida.', el('br'), el('b', { text: 'Se conserva:' }), ' oro, objetos mágicos, gemas, pistas y experiencia ganados.', el('br'), el('b', { text: 'Se pierde:' }), ' el botín del Jefe Final (triple de oro y, con tesoro mágico, objetos mágicos) y su tirada de experiencia garantizada.', el('br'), el('b', { text: 'Mazmorra:' }), ' se cierra; la próxima aventura es una nueva.', el('br'), el('b', { text: 'Quests:' }), ' una quest aceptada y sin cumplir fracasa y se descarta.', el('br'), el('b', { text: 'Entre aventuras:' }), ' vida, hechizos y habilidades de un solo uso se recuperan; el oro compra equipo o nuevos aventureros.'));
-      const fallen = []; g.party.forEach((h, i) => { if (h.dead) fallen.push(i); });
-      if (fallen.length && s.outcome !== Game.Outcome.DEFEAT) {
-        c.append(el('h3', { text: 'Iglesia · héroes caídos (p.56-57)' }), el('p.sub', { text: 'Sólo se puede resucitar a quien el grupo sacó de la mazmorra (p.56). El rito cuesta ' + Game.RESURRECTION_COST + ' gp: tira d6; si sale igual o menor que el nivel del héroe, vuelve a la vida. Si falla, el oro se pierde y el héroe queda perdido para siempre. Un solo intento por héroe.' }));
-        for (const i of fallen) {
-          const h = g.party[i], st = g.resurrectionTried(i) ? 'rito fallido: perdido' : !g.bodyRecovered(i) ? 'el cuerpo quedó en la mazmorra' : g.canResurrect(i) ? 'nivel ' + h.level + ': resucita con 1 a ' + h.level + (g.churchPays(i) ? ' · lo paga la iglesia por el símbolo sagrado (p.51)' : '') : 'faltan ' + (g.resurrectionCost(i) - g.spendable()) + ' gp';
-          c.append(el('div.row.between', el('span', { text: h.name + ' (' + h.cls.label + ') · ' + st, style: { color: g.resurrectionTried(i) ? th.bad : th.text } }), g.canResurrect(i) ? UI.btn('Resucitar', () => this.act(() => this.g.resurrect(i)), { primary: true }) : null));
-        }
-      }
-      const afflicted = []; g.party.forEach((h, i) => { if (!h.dead && (h.cursed || h.petrified)) afflicted.push(i); });
-      if (afflicted.length && s.outcome !== Game.Outcome.DEFEAT) {
-        c.append(el('h3', { text: 'Iglesia · Bendición (p.20)' }));
-        for (const i of afflicted) { const h = g.party[i]; c.append(el('div.row.between', el('span', { text: h.name + ' · ' + (h.petrified ? 'petrificado' : 'maldito') + (g.canChurchBless(i) ? '' : ' · faltan ' + (Game.CHURCH_BLESSING_COST - g.spendable()) + ' gp') }), g.canChurchBless(i) ? UI.btn('Bendecir (100 gp)', () => this.act(() => this.g.churchBlessing(i)), { primary: true }) : null)); }
-      }
       const canContinue = s.outcome !== Game.Outcome.DEFEAT && g.survivors().length > 0;
+      // Iglesia, oro y tienda se atienden en el Pueblo (p.19-22, p.56-57); aquí sólo se resume lo pendiente.
+      if (s.outcome !== Game.Outcome.DEFEAT) {
+        let dead = 0, out = 0, afflicted = 0;
+        g.party.forEach((h, i) => { if (h.dead) { dead++; if (g.bodyRecovered(i) && !g.resurrectionTried(i)) out++; } else if (h.cursed || h.petrified) afflicted++; });
+        const sum = dead === 0 && afflicted === 0 ? 'Nadie necesita a la iglesia.' : (dead > 0 ? dead + ' caído(s), ' + out + ' con el cuerpo fuera de la mazmorra (rito: ' + Game.RESURRECTION_COST + ' gp, p.56)' : '')
+          + (dead > 0 && afflicted > 0 ? ' · ' : '') + (afflicted > 0 ? afflicted + ' maldito(s) o petrificado(s) (Bendición: ' + Game.CHURCH_BLESSING_COST + ' gp, p.20)' : '');
+        const holder = { g: this.g };
+        c.append(el('h3', { text: 'Pueblo · iglesia, oro y tienda' }), el('p.sub', { text: sum + ' · Oro del grupo: ' + g.spendable() + ' gp.' }),
+          el('div.row', UI.btn('Ir al Pueblo', () => UI.pueblo(app, holder, {
+            shopLabel: canContinue ? 'Continuar campaña: tienda' : null,
+            onClose: (ng) => { this.g = ng; this.t.game = ng; this.build(); },
+            onShop: canContinue ? (ng) => app.continueCampaign(ng, this.t) : null }), { primary: dead > 0 || afflicted > 0 })));
+      }
       c.append(el('div.row', canContinue ? UI.btn('Continuar campaña', () => app.continueCampaign(this.g, this.t), { primary: true }) : null, g.survivors().length ? UI.btn('Guardar héroes', () => app.saveHeroes(this.g)) : null, UI.btn('Hoja de registro', () => UI.ledgerDialog(this.g))));
       c.append(el('div.row', UI.btn('Guardar partida', () => app.saveGame(this.g, this.t)), UI.btn('Cargar partida', () => app.loadGame()), UI.btn('Nueva partida', () => app.newSetup(), { primary: !canContinue }), UI.btn('Portada', () => app.title())));
       this.root.append(c); UI.numberKeys(this.root);
@@ -5944,7 +6082,7 @@ FAD.BUILD = '2.1.1-054652ad';
     }
     actionName(a) {
       const g = this.game;
-      switch (a.type) { case Act.AUTO: return 'Automático'; case Act.ATTACK: return 'Atacar'; case Act.SPELL: return 'Lanzar ' + Game.spellName(a.spell); case Act.HEAL: return a.target >= 0 && a.target < g.party.length ? 'Curar a ' + g.party[a.target].name : 'Curar al más herido'; case Act.RAGE: return 'Furia'; case Act.CHOP: return 'Hachazo'; case Act.SWAP: return 'Cambiar'; case Act.POTION: return 'Poción'; case Act.LANTERN: return 'Recoger la linterna'; case Act.ENTITY: return 'Invocar a la entidad'; case Act.FREE: return 'Romper la cadena del prisionero'; default: return 'Escudo'; }
+      switch (a.type) { case Act.AUTO: return 'Automático'; case Act.ATTACK: return 'Atacar'; case Act.SPELL: return 'Lanzar ' + Game.spellName(a.spell); case Act.HEAL: return a.target >= 0 && a.target < g.party.length ? 'Curar a ' + g.party[a.target].name : 'Curar al más herido'; case Act.RAGE: return 'Furia'; case Act.CHOP: return 'Hachazo'; case Act.SWAP: return 'Cambiar'; case Act.POTION: return 'Poción'; case Act.LANTERN: return 'Recoger la linterna'; case Act.ENTITY: return 'Invocar a la entidad'; case Act.LOOT: return a.target >= 0 && a.target < g.party.length ? 'Tomar del cuerpo de ' + g.party[a.target].name : 'Tomar del caído'; case Act.FREE: return 'Romper la cadena del prisionero'; default: return 'Escudo'; }
     }
     setAct(owner, i, a) { this.act(() => this.table.setHeroAction(owner, i, a)); }
     combatActions(box) {
@@ -5965,6 +6103,8 @@ FAD.BUILD = '2.1.1-054652ad';
           // p.73: romper la cadena del prisionero reemplaza el ataque (Ataque contra nivel 4; pícaros y bárbaros suman su nivel).
           if (g.prisonerChainedHere()) add('Romper la cadena (nivel 4' + (h.cls === HeroClass.ROGUE || h.cls === HeroClass.BARBARIAN ? ', +' + h.level : '') + ')', new Action(Act.FREE, null, -1, -1));
           if (h.itemCount(Item.Type.HEALING_POTION) > 0 && h.cls !== HeroClass.BARBARIAN && !h.potionDrunk) add('Beber poción', new Action(Act.POTION, null, -1, -1));
+          // p.56: tomar lo útil del cuerpo de un caído cuesta el ataque del turno.
+          for (const d of g.fallenHere()) if (g.canLootFallen(i, d)) add('Tomar del cuerpo de ' + g.party[d].name, new Action(Act.LOOT, null, d, -1));
           if (g.lanternOut()) add('Recoger la linterna', new Action(Act.LANTERN, null, -1, -1));
           if (h.shield) add(h.shieldOnBack ? 'Embrazar el escudo (p.80)' : 'Colgar el escudo (p.80)', new Action(Act.SHIELD, null, -1, -1));
           if (h.entity != null && !h.entityUsed) add('Invocar a la entidad', new Action(Act.ENTITY, null, -1, -1));
@@ -6042,6 +6182,7 @@ FAD.BUILD = '2.1.1-054652ad';
         if (pos > 1) it.push({ label: 'Atacar antes (ahora ataca ' + pos + '.º)', onClick: () => this.act(() => this.game.actFirst(i)) });
         it.push({ label: 'Volver al orden de marcha para atacar', onClick: () => this.act(() => this.game.resetAttackOrder()) });
         if (h.shield) it.push({ label: h.shieldOnBack ? 'Embrazar el escudo (pierde el ataque, p.80)' : 'Colgar el escudo a la espalda (mano libre, pierde el ataque, p.80)', onClick: sa(new Action(Act.SHIELD, null, -1, -1)) });
+        for (const d of g.fallenHere()) if (g.canLootFallen(i, d)) it.push({ label: 'Tomar del cuerpo de ' + g.party[d].name + ' (pierde el ataque, p.56)', onClick: sa(new Action(Act.LOOT, null, d, -1)) });
         if (g.prisonerChainedHere()) it.push({ label: 'Romper la cadena del prisionero (nivel 4, p.73)', onClick: sa(new Action(Act.FREE, null, -1, -1)) });
         if (g.lanternOut()) it.push({ label: 'Recoger la linterna (pierde el ataque)', onClick: sa(new Action(Act.LANTERN, null, -1, -1)) });
         if (h.entity != null && !h.entityUsed) it.push({ label: 'Invocar ' + (h.entity === 'ANGEL' ? 'al ángel (cura por completo al más herido)' : 'al demonio (4 heridas o hasta 6 secuaces)'), onClick: sa(new Action(Act.ENTITY, null, -1, -1)) });
@@ -6385,6 +6526,8 @@ label.fld { display: flex; flex-direction: column; gap: .2rem; font-size: .9em; 
 [data-device="phone"] .monster-sheet, [data-orient="portrait"] .monster-sheet { flex-direction: column; align-items: stretch; }
 [data-device="phone"] .monster-sheet .monster-card, [data-orient="portrait"] .monster-sheet .monster-card { flex: none; align-self: center; width: min(23.75rem, 100%); }
 .bestiary h3 { margin: 1rem 0 .375rem; }
+.pueblo h3 { margin: 1rem 0 .25rem; } .pueblo h3:first-of-type { margin-top: .75rem; } .pueblo p { margin: .25rem 0; }
+.pueblo-row { padding: .25rem 0; gap: .75rem; }
 .bestiary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; }
 [data-device="tablet"] .bestiary-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 [data-device="phone"] .bestiary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
